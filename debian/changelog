@@ -1,3 +1,19 @@
+light-locker (1.8.0-3ubuntu4+unity6) resolute; urgency=medium
+
+  * d/p/0012: in a Unity session light-locker takes org.gnome.ScreenSaver
+    from an owner that allows replacement (Unity) instead of exiting when
+    the name has an owner, so it runs whether it starts before or after
+    Unity, and when it is started again. Another owner (a running
+    light-locker) keeps the name and light-locker exits as before. In a
+    Unity session it no longer clears logind's LockedHint when it takes the
+    name; Unity clears its own. Other desktops are unchanged.
+  * d/p/0013: tests of the above in make check.
+  * d/light-locker-unity.desktop: autostart entry for the Unity session
+    only (OnlyShowIn=Unity, X-systemd-skip=true); light-locker.desktop is
+    unchanged.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 01 Dec 2026 18:35:03 +0000
+
 light-locker (1.8.0-3ubuntu4+unity5) resolute; urgency=medium
 
   * d/p/0008: in a Unity session (Unity in XDG_CURRENT_DESKTOP) the timer
