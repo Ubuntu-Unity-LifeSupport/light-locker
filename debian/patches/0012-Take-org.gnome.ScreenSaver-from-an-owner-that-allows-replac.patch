@@ -1,0 +1,80 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 1 Dec 2026 18:33:59 +0000
+Subject: Take org.gnome.ScreenSaver from an owner that allows replacement
+
+In a Unity session the locker was the first process to own
+org.gnome.ScreenSaver: light-locker exited when the name had an owner,
+and Unity owns it without allowing replacement. A light-locker started
+or restarted after Unity took the name could not run.
+
+In a Unity session light-locker now requests the name with
+DBUS_NAME_FLAG_REPLACE_EXISTING instead of checking for an owner first.
+An owner that allows replacement (Unity) gives it up; any other owner
+(another light-locker) keeps it and light-locker exits as before.
+
+It also no longer clears logind's LockedHint when it takes the name in
+a Unity session: the previous locker is Unity, which may still be locked
+and clears its own hint when it unlocks.
+
+Other desktops are unchanged.
+
+Forwarded: no
+Last-Update: 2026-12-01
+---
+Index: light-locker/src/gs-listener-dbus.c
+===================================================================
+--- light-locker.orig/src/gs-listener-dbus.c
++++ light-locker/src/gs-listener-dbus.c
+@@ -1917,8 +1917,7 @@ gs_listener_class_init (GSListenerClass
+ 
+ 
+ static gboolean
+-screensaver_is_running (DBusConnection *connection,
+-                        gboolean        unity)
++screensaver_is_running (DBusConnection *connection)
+ {
+         DBusError error;
+         gboolean  exists;
+@@ -1926,9 +1925,7 @@ screensaver_is_running (DBusConnection *
+         g_return_val_if_fail (connection != NULL, FALSE);
+ 
+         dbus_error_init (&error);
+-        exists = FALSE;
+-        if (! unity)
+-                exists = dbus_bus_name_has_owner (connection, GS_SERVICE, &error);
++        exists = dbus_bus_name_has_owner (connection, GS_SERVICE, &error);
+         if (dbus_error_is_set (&error)) {
+                 dbus_error_free (&error);
+         }
+@@ -1978,7 +1975,7 @@ gs_listener_acquire (GSListener *listene
+ 
+         unity = gs_desktop_is_unity (g_getenv ("XDG_CURRENT_DESKTOP"));
+ 
+-        if (screensaver_is_running (listener->priv->connection, unity)) {
++        if (! unity && screensaver_is_running (listener->priv->connection)) {
+                 g_set_error (error,
+                              GS_LISTENER_ERROR,
+                              GS_LISTENER_ERROR_ACQUISITION_FAILURE,
+@@ -2022,7 +2019,7 @@ gs_listener_acquire (GSListener *listene
+         if (unity) {
+                 res = dbus_bus_request_name (listener->priv->connection,
+                                              GS_SERVICE_GNOME,
+-                                             DBUS_NAME_FLAG_DO_NOT_QUEUE,
++                                             DBUS_NAME_FLAG_REPLACE_EXISTING | DBUS_NAME_FLAG_DO_NOT_QUEUE,
+                                              &buserror);
+                 if (res != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER
+                     && res != DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER) {
+@@ -2152,8 +2149,11 @@ names_acquired:
+ #endif
+ #endif
+ 
+-                        /* Not locked yet: clear a hint left by a previous locker. */
+-                        gs_listener_set_locked_hint (listener, FALSE);
++                        /* Not locked yet: clear a hint left by a previous locker.
++                         * In a Unity session the previous locker is Unity, which
++                         * may still be locked and clears its own hint. */
++                        if (! unity)
++                                gs_listener_set_locked_hint (listener, FALSE);
+ 
+                         return (res != -1);
+                 }

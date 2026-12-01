@@ -1,0 +1,151 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 1 Dec 2026 18:34:30 +0000
+Subject: Test taking org.gnome.ScreenSaver from a replaceable owner
+
+The listener-acquire cases cover 0012:
+ - Unity desktop, org.gnome.ScreenSaver owned with
+   DBUS_NAME_FLAG_ALLOW_REPLACEMENT: light-locker owns both names and
+   writes no SetLockedHint.
+ - XFCE, the same owner: light-locker stops, the owner keeps the name.
+ - XFCE, both names free: light-locker owns both, one
+   SetLockedHint(false).
+ - The Unity cases that start light-locker expect no SetLockedHint.
+
+Forwarded: no
+Last-Update: 2026-12-01
+---
+Index: light-locker/src/test-listener-inhibit.c
+===================================================================
+--- light-locker.orig/src/test-listener-inhibit.c
++++ light-locker/src/test-listener-inhibit.c
+@@ -664,14 +664,14 @@ name_owner (GDBusConnection *connection,
+ }
+ 
+ static void
+-take_name (GDBusConnection *connection, const char *name)
++take_name_flags (GDBusConnection *connection, const char *name, guint flags)
+ {
+         GVariant *reply;
+         guint result = 0;
+ 
+         reply = g_dbus_connection_call_sync (connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                              "org.freedesktop.DBus", "RequestName",
+-                                             g_variant_new ("(su)", name, DBUS_NAME_FLAG_DO_NOT_QUEUE),
++                                             g_variant_new ("(su)", name, flags),
+                                              G_VARIANT_TYPE ("(u)"), G_DBUS_CALL_FLAGS_NONE, WAIT_MS,
+                                              NULL, NULL);
+         g_assert_nonnull (reply);
+@@ -680,6 +680,12 @@ take_name (GDBusConnection *connection,
+         g_assert_cmpuint (result, ==, DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+ }
+ 
++static void
++take_name (GDBusConnection *connection, const char *name)
++{
++        take_name_flags (connection, name, DBUS_NAME_FLAG_DO_NOT_QUEUE);
++}
++
+ /* light-locker owns the name: an owner, and none of the test's connections */
+ static void
+ assert_listener_owns (GDBusConnection *test, GDBusConnection *other, const char *name)
+@@ -759,7 +765,7 @@ test_unity_desktop_freedesktop_name_take
+         g_assert_no_error (error);
+         assert_listener_owns (test, other, GSS_NAME);
+         assert_owner (test, SS_NAME, other);
+-        assert_one_locked_hint_false ();
++        assert_no_locked_hint ();
+         close_connection (other);
+         close_connection (test);
+ }
+@@ -818,7 +824,7 @@ test_unity_desktop_freedesktop_free (GSL
+         g_assert_no_error (error);
+         assert_listener_owns (test, NULL, GSS_NAME);
+         assert_listener_owns (test, NULL, SS_NAME);
+-        assert_one_locked_hint_false ();
++        assert_no_locked_hint ();
+         close_connection (test);
+ }
+ 
+@@ -835,7 +841,7 @@ test_unity_desktop_freedesktop_request_e
+         g_assert_no_error (error);
+         assert_listener_owns (test, NULL, GSS_NAME);
+         assert_owner (test, SS_NAME, NULL);
+-        assert_one_locked_hint_false ();
++        assert_no_locked_hint ();
+         close_connection (test);
+ }
+ 
+@@ -857,6 +863,60 @@ test_unity_desktop_gnome_request_error (
+         close_connection (test);
+ }
+ 
++/* Unity desktop, the owner of org.gnome.ScreenSaver allows replacement, as
++ * Unity does: light-locker takes it over and leaves the hint to Unity */
++static void
++test_unity_desktop_gnome_name_replaceable (GSListener *listener)
++{
++        GDBusConnection *test = new_connection ();
++        GDBusConnection *other = new_connection ();
++        GError *error = NULL;
++
++        take_name_flags (other, GSS_NAME, DBUS_NAME_FLAG_ALLOW_REPLACEMENT);
++        g_assert_true (gs_listener_acquire (listener, &error));
++        g_assert_no_error (error);
++        assert_listener_owns (test, other, GSS_NAME);
++        assert_listener_owns (test, other, SS_NAME);
++        assert_no_locked_hint ();
++        close_connection (other);
++        close_connection (test);
++}
++
++/* other desktops do not take a replaceable org.gnome.ScreenSaver */
++static void
++test_other_desktop_gnome_name_replaceable (GSListener *listener)
++{
++        GDBusConnection *test = new_connection ();
++        GDBusConnection *other = new_connection ();
++        GError *error = NULL;
++
++        take_name_flags (other, GSS_NAME, DBUS_NAME_FLAG_ALLOW_REPLACEMENT);
++        g_assert_false (gs_listener_acquire (listener, &error));
++        g_assert_nonnull (error);
++        g_clear_error (&error);
++        assert_owner (test, GSS_NAME, other);
++        assert_owner (test, SS_NAME, NULL);
++        assert_no_locked_hint ();
++        close_connection (other);
++        close_connection (test);
++}
++
++/* other desktops, both names free: light-locker owns both and clears the
++ * hint as before */
++static void
++test_other_desktop_names_free (GSListener *listener)
++{
++        GDBusConnection *test = new_connection ();
++        GError *error = NULL;
++
++        g_assert_true (gs_listener_acquire (listener, &error));
++        g_assert_no_error (error);
++        assert_listener_owns (test, NULL, GSS_NAME);
++        assert_listener_owns (test, NULL, SS_NAME);
++        assert_one_locked_hint_false ();
++        close_connection (test);
++}
++
+ typedef struct {
+         const char *path;
+         void      (*func) (void);
+@@ -885,6 +945,12 @@ static const Case cases[] = {
+           test_unity_desktop_freedesktop_request_error },
+         { "/listener-acquire/unity_desktop_gnome_request_error", NULL, "Unity:Unity7:ubuntu",
+           test_unity_desktop_gnome_request_error },
++        { "/listener-acquire/unity_desktop_gnome_name_replaceable", NULL, "Unity:Unity7:ubuntu",
++          test_unity_desktop_gnome_name_replaceable },
++        { "/listener-acquire/other_desktop_gnome_name_replaceable", NULL, "XFCE",
++          test_other_desktop_gnome_name_replaceable },
++        { "/listener-acquire/other_desktop_names_free", NULL, "XFCE",
++          test_other_desktop_names_free },
+ };
+ 
+ static void
