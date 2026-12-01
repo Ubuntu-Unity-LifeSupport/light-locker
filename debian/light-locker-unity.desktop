@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Screen Locker
+Exec=light-locker
+OnlyShowIn=Unity;
+NoDisplay=true
+X-systemd-skip=true
