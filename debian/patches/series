@@ -13,3 +13,4 @@
 0013-Test-taking-org.gnome.ScreenSaver-from-a-replaceable-owner.patch
 0015-Cover-a-locked-session-that-is-not-visible.patch
 0016-Cover-a-full-screen-window-too.patch
+0014-Bound-the-screen-grab-in-Unity-and-do-not-hold-suspend.patch

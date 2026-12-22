@@ -1,3 +1,17 @@
+light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
+
+  * d/p/0014: in a Unity session the screen grab is tried for at most 1 s.
+    Requests to the display manager are made one at a time. The suspend
+    delay is held while locked and given up only when a sleep is announced,
+    once it is safe; it is taken again on resume. On a suspend whose lock
+    could not grab, light-locker locks through the display manager.
+    Applied after 0015 and 0016.
+  * d/control: depend on lightdm (>= 1.32.0-6ubuntu4+unity4~).
+  * The running display manager is not restarted by the upgrade: reboot
+    after installing.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 22 Dec 2026 10:59:09 +0000
+
 light-locker (1.8.0-3ubuntu4+unity7) resolute; urgency=medium
 
   * d/p/0015: in a Unity session a locked session that is not visible, or

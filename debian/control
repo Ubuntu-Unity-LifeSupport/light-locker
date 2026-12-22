@@ -26,7 +26,7 @@ Vcs-Browser: https://salsa.debian.org/xfce-extras-team/light-locker
 
 Package: light-locker
 Architecture: any
-Depends: lightdm, ${misc:Depends}, ${shlibs:Depends}
+Depends: lightdm (>= 1.32.0-6ubuntu4+unity4~), ${misc:Depends}, ${shlibs:Depends}
 Recommends: light-locker-settings | xfce4-power-manager
 Description: simple screen locker for lightDM display manager
  light-locker is a simple screen locker that aims to have simple, sane, secure

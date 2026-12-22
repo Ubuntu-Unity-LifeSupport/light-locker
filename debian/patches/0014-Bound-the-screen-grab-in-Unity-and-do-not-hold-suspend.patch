@@ -1,0 +1,1104 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 22 Dec 2026 00:03:48 +0000
+Subject: Bound the screen grab in Unity, one display manager request at a time, hold a suspend only until it is safe
+
+While another client holds an active keyboard grab, gs_grab_grab_window
+retried with sleep(1) on the main thread for about 12 s before failing:
+light-locker answered no D-Bus call in that time, an explicit lock
+reached the greeter only after it, and a suspend waited for logind's
+inhibitor timeout because the delay is released only once the lock
+window is mapped.
+
+In a Unity session the grab is now tried every 100 ms for at most 1 s
+(the pointer once more after the keyboard is held). Unity's display
+manager lock and the session's lock fallback act when it fails; other
+desktops keep the old loop.
+
+Requests to the display manager (lock, switch to the greeter) no longer
+start a timer each: one request is pending at a time, a new one joins it
+without restarting its timer, and a lock takes the place of a switch.
+The timer is removed with the monitor.
+
+The suspend delay is now given up only for an announced sleep: at once
+when the lock window is up, else when it comes up, when the session is
+switched away or after 2 s; at once when the session is not visible and
+there is no lock. On a suspend whose lock could not grab, light-locker
+locks through the display manager first. The delay is taken again on
+resume and when logind unlocks the session while light-locker is not
+active. It is never taken twice. This is on every desktop.
+
+Forwarded: no
+Last-Update: 2026-12-22
+Assisted-by: LLM claude-opus-5-6, claude-opus-5-5
+---
+Index: light-locker-u8/src/Makefile.am
+===================================================================
+--- light-locker-u8.orig/src/Makefile.am
++++ light-locker-u8/src/Makefile.am
+@@ -92,6 +92,10 @@ light_locker_SOURCES =	\
+ 	gs-debug.h		\
+ 	gs-grab-x11.c		\
+ 	gs-grab.h		\
++	gs-grab-bounded.c	\
++	gs-grab-bounded.h	\
++	gs-dm-request.c		\
++	gs-dm-request.h		\
+ 	gs-content.c		\
+ 	gs-content.h		\
+ 	gs-cover-x11.c		\
+@@ -122,7 +126,7 @@ preview_LDADD =		\
+ 	$(SAVER_LIBS)			\
+ 	$(NULL)
+ 
+-check_PROGRAMS = test-listener-inhibit test-lock-after test-cover
++check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request
+ TESTS = $(check_PROGRAMS)
+ 
+ test_listener_inhibit_SOURCES =	\
+@@ -168,6 +172,8 @@ test_cover_SOURCES =		\
+ 	gs-window.h		\
+ 	gs-grab-x11.c		\
+ 	gs-grab.h		\
++	gs-grab-bounded.c	\
++	gs-grab-bounded.h	\
+ 	gs-content.c		\
+ 	gs-content.h		\
+ 	gs-lock-after.c		\
+@@ -186,6 +192,26 @@ test_cover_LDADD =		\
+ 	$(XCOMPOSITE_LIBS)	\
+ 	$(NULL)
+ 
++test_grab_bounded_SOURCES =	\
++	test-grab-bounded.c	\
++	gs-grab-bounded.c	\
++	gs-grab-bounded.h	\
++	$(NULL)
++
++test_grab_bounded_LDADD =	\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(NULL)
++
++test_dm_request_SOURCES =	\
++	test-dm-request.c	\
++	gs-dm-request.c		\
++	gs-dm-request.h		\
++	$(NULL)
++
++test_dm_request_LDADD =		\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(NULL)
++
+ EXTRA_DIST =				\
+ 	debug-screensaver.sh		\
+ 	gs-marshal.list			\
+Index: light-locker-u8/src/gs-grab-bounded.c
+===================================================================
+--- /dev/null
++++ light-locker-u8/src/gs-grab-bounded.c
+@@ -0,0 +1,45 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A keyboard and pointer grab bounded in time
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include "gs-grab-bounded.h"
++
++/* Tries the keyboard, then the pointer, every step_us until both are held
++ * or budget_us has passed.  The pointer is tried at least once after the
++ * keyboard is held, even past the budget. */
++void
++gs_grab_bounded (GSGrabTryFunc   try_keyboard,
++                 GSGrabTryFunc   try_mouse,
++                 gpointer        data,
++                 gint64          budget_us,
++                 gulong          step_us,
++                 GSGrabClockFunc now,
++                 GSGrabNapFunc   nap,
++                 gboolean       *keyboard,
++                 gboolean       *mouse)
++{
++        gint64 deadline = now () + budget_us;
++
++        *keyboard = FALSE;
++        *mouse = FALSE;
++
++        while (! (*keyboard = try_keyboard (data))) {
++                if (now () + (gint64) step_us > deadline)
++                        return;
++                nap (step_us);
++        }
++
++        while (! (*mouse = try_mouse (data))) {
++                if (now () + (gint64) step_us > deadline)
++                        return;
++                nap (step_us);
++        }
++}
+Index: light-locker-u8/src/gs-grab-bounded.h
+===================================================================
+--- /dev/null
++++ light-locker-u8/src/gs-grab-bounded.h
+@@ -0,0 +1,34 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A keyboard and pointer grab bounded in time
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef __GS_GRAB_BOUNDED_H
++#define __GS_GRAB_BOUNDED_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++typedef gboolean (* GSGrabTryFunc)   (gpointer data);
++typedef gint64   (* GSGrabClockFunc) (void);
++typedef void     (* GSGrabNapFunc)   (gulong microseconds);
++
++void gs_grab_bounded (GSGrabTryFunc   try_keyboard,
++                      GSGrabTryFunc   try_mouse,
++                      gpointer        data,
++                      gint64          budget_us,
++                      gulong          step_us,
++                      GSGrabClockFunc now,
++                      GSGrabNapFunc   nap,
++                      gboolean       *keyboard,
++                      gboolean       *mouse);
++
++G_END_DECLS
++
++#endif /* __GS_GRAB_BOUNDED_H */
+Index: light-locker-u8/src/gs-grab-x11.c
+===================================================================
+--- light-locker-u8.orig/src/gs-grab-x11.c
++++ light-locker-u8/src/gs-grab-x11.c
+@@ -36,6 +36,12 @@
+ #include "gs-window.h"
+ #include "gs-grab.h"
+ #include "gs-debug.h"
++#include "gs-grab-bounded.h"
++#include "gs-lock-after.h"
++
++/* In Unity the display manager and the lock fallback lock without the grab. */
++#define BOUNDED_GRAB_BUDGET_US 1000000
++#define BOUNDED_GRAB_STEP_US   100000
+ 
+ static void     gs_grab_class_init (GSGrabClass *klass);
+ static void     gs_grab_init       (GSGrab      *grab);
+@@ -58,8 +64,20 @@ struct GSGrabPrivate
+         GdkScreen *keyboard_grab_screen;
+ 
+         GtkWidget *invisible;
++
++        guint      bounded : 1;
+ };
+ 
++typedef struct
++{
++        GSGrab    *grab;
++        GdkWindow *window;
++        GdkScreen *screen;
++        gboolean   hide_cursor;
++        int        kstatus;
++        int        mstatus;
++} BoundedTry;
++
+ static const char *
+ grab_string (int status)
+ {
+@@ -550,6 +568,24 @@ request_shell_exit_overview (GSGrab *gra
+         g_object_unref (message);
+ }
+ 
++static gboolean
++bounded_try_keyboard (gpointer data)
++{
++        BoundedTry *t = data;
++
++        t->kstatus = gs_grab_get_keyboard (t->grab, t->window, t->screen);
++        return t->kstatus == GDK_GRAB_SUCCESS;
++}
++
++static gboolean
++bounded_try_mouse (gpointer data)
++{
++        BoundedTry *t = data;
++
++        t->mstatus = gs_grab_get_mouse (t->grab, t->window, t->screen, t->hide_cursor);
++        return t->mstatus == GDK_GRAB_SUCCESS;
++}
++
+ gboolean
+ gs_grab_grab_window (GSGrab    *grab,
+                      GdkWindow *window,
+@@ -565,6 +601,20 @@ gs_grab_grab_window (GSGrab    *grab,
+         /* First, have stuff we control in GNOME un-grab */
+         request_shell_exit_overview (grab);
+ 
++        if (grab->priv->bounded) {
++                BoundedTry t = { grab, window, screen, hide_cursor, -1, -1 };
++                gboolean   k, m;
++
++                gs_grab_bounded (bounded_try_keyboard, bounded_try_mouse, &t,
++                                 BOUNDED_GRAB_BUDGET_US, BOUNDED_GRAB_STEP_US,
++                                 g_get_monotonic_time, g_usleep, &k, &m);
++                kstatus = t.kstatus;
++                mstatus = t.mstatus;
++                gs_debug ("Bounded grab: keyboard %s, pointer %s",
++                          k ? "held" : "not held", m ? "held" : "not held");
++                goto DECIDE;
++        }
++
+  AGAIN:
+ 
+         for (i = 0; i < retries; i++) {
+@@ -600,6 +650,8 @@ gs_grab_grab_window (GSGrab    *grab,
+                           grab_string (mstatus));
+         }
+ 
++ DECIDE:
++
+ #if 0
+         /* FIXME: release the pointer grab so GTK will work */
+         gs_grab_release_mouse (grab);
+@@ -720,6 +772,7 @@ gs_grab_init (GSGrab *grab)
+         grab->priv->session_bus = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, NULL);
+ 
+         grab->priv->mouse_hide_cursor = FALSE;
++        grab->priv->bounded = gs_desktop_is_unity (g_getenv ("XDG_CURRENT_DESKTOP"));
+         grab->priv->invisible = gtk_invisible_new ();
+         gtk_widget_show (grab->priv->invisible);
+ }
+Index: light-locker-u8/src/gs-listener-dbus.c
+===================================================================
+--- light-locker-u8.orig/src/gs-listener-dbus.c
++++ light-locker-u8/src/gs-listener-dbus.c
+@@ -108,6 +108,7 @@ enum {
+         BLANKING,
+         INHIBIT,
+         IDLE_TIME,
++        UNLOCKED_INACTIVE,
+         LAST_SIGNAL
+ };
+ 
+@@ -528,6 +529,11 @@ gs_listener_delay_suspend (GSListener *l
+ 
+         gs_debug ("Delay suspend");
+ 
++        if (listener->priv->delay_fd >= 0) {
++                gs_debug ("Suspend already delayed: fd=%d", listener->priv->delay_fd);
++                return;
++        }
++
+         if (listener->priv->system_connection == NULL) {
+                 gs_debug ("No connection to the system bus");
+                 return;
+@@ -1453,7 +1459,10 @@ listener_dbus_handle_system_message (DBu
+                 if (dbus_message_is_signal (message, SYSTEMD_LOGIND_SESSION_INTERFACE, "Unlock")) {
+                         if (_listener_message_path_is_our_session (listener, message)) {
+                                 gs_debug ("systemd requested session unlock");
+-                                gs_listener_set_active (listener, FALSE);
++                                if (listener->priv->active)
++                                        gs_listener_set_active (listener, FALSE);
++                                else
++                                        g_signal_emit (listener, signals [UNLOCKED_INACTIVE], 0);
+                         }
+ 
+                         return DBUS_HANDLER_RESULT_HANDLED;
+@@ -1810,6 +1819,16 @@ gs_listener_class_init (GSListenerClass
+                               NULL,
+                               NULL,
+                               g_cclosure_marshal_VOID__VOID,
++                              G_TYPE_NONE,
++                              0);
++        signals [UNLOCKED_INACTIVE] =
++                g_signal_new ("unlocked-inactive",
++                              G_TYPE_FROM_CLASS (object_class),
++                              G_SIGNAL_RUN_LAST,
++                              0,
++                              NULL,
++                              NULL,
++                              g_cclosure_marshal_VOID__VOID,
+                               G_TYPE_NONE,
+                               0);
+         signals [SESSION_SWITCHED] =
+Index: light-locker-u8/src/gs-monitor.c
+===================================================================
+--- light-locker-u8.orig/src/gs-monitor.c
++++ light-locker-u8/src/gs-monitor.c
+@@ -39,11 +39,15 @@
+ #include "gs-monitor.h"
+ #include "gs-debug.h"
+ #include "gs-lock-after.h"
++#include "gs-dm-request.h"
+ 
+ static void     gs_monitor_class_init (GSMonitorClass *klass);
+ static void     gs_monitor_init       (GSMonitor      *monitor);
+ static void     gs_monitor_finalize   (GObject        *object);
+ 
++/* Wait for the greeter before a suspend locked without the grab. */
++#define SUSPEND_WAIT_MS 2000
++
+ #define GS_MONITOR_GET_PRIVATE(o) (G_TYPE_INSTANCE_GET_PRIVATE ((o), GS_TYPE_MONITOR, GSMonitorPrivate))
+ 
+ struct GSMonitorPrivate
+@@ -58,6 +62,13 @@ struct GSMonitorPrivate
+         guint            idle_hint : 1;
+         guint            perform_lock : 1;
+         guint            lock_on_lid : 1;
++        guint            sleep_announced : 1;
++        guint            mapped : 1;
++
++        guint            suspend_wait_id;
++
++        GSDMRequest      request;
++        guint            request_id;
+ };
+ 
+ G_DEFINE_TYPE (GSMonitor, gs_monitor, G_TYPE_OBJECT)
+@@ -89,54 +100,114 @@ gs_monitor_lock_screen (GSMonitor *monit
+ 
+ }
+ 
+-static gboolean
+-gs_monitor_lock_session (GSMonitor *monitor)
++static void
++dm_request_fire (GSMonitor *monitor)
+ {
+-        gboolean visible;
++        GSDMRequest request = monitor->priv->request;
++
++        monitor->priv->request = GS_DM_REQUEST_NONE;
++        if (monitor->priv->request_id != 0) {
++                g_source_remove (monitor->priv->request_id);
++                monitor->priv->request_id = 0;
++        }
+ 
+-        visible = gs_manager_get_session_visible (monitor->priv->manager);
++        if (request == GS_DM_REQUEST_NONE)
++                return;
+ 
+         /* Only switch to greeter if we are the visible session */
+-        if (visible) {
+-                gs_listener_send_lock_session (monitor->priv->listener);
+-        } else {
++        if (! gs_manager_get_session_visible (monitor->priv->manager)) {
+                 /* Show the content in case the session gets visible again. */
+                 gs_manager_show_content (monitor->priv->manager);
++                return;
+         }
+ 
+-        return FALSE;
++        if (request == GS_DM_REQUEST_LOCK)
++                gs_listener_send_lock_session (monitor->priv->listener);
++        else
++                gs_listener_send_switch_greeter (monitor->priv->listener);
+ }
+ 
+ static gboolean
+-gs_monitor_switch_greeter (GSMonitor *monitor)
++dm_request_timeout_cb (GSMonitor *monitor)
+ {
+-        gboolean visible;
++        monitor->priv->request_id = 0;
++        dm_request_fire (monitor);
+ 
+-        visible = gs_manager_get_session_visible (monitor->priv->manager);
++        return G_SOURCE_REMOVE;
++}
+ 
+-        /* Only switch to greeter if we are the visible session */
+-        if (visible) {
+-                gs_listener_send_switch_greeter (monitor->priv->listener);
+-        } else {
+-                /* Show the content in case the session gets visible again. */
+-                gs_manager_show_content (monitor->priv->manager);
++/* now: at once, else after 1 s for the VT switch or the resume to complete. */
++static void
++dm_request (GSMonitor   *monitor,
++            GSDMRequest  request,
++            gboolean     now)
++{
++        switch (gs_dm_request_join (&monitor->priv->request, request, now,
++                                    monitor->priv->request_id != 0)) {
++        case GS_DM_FIRE:
++                dm_request_fire (monitor);
++                break;
++        case GS_DM_START_TIMER:
++                monitor->priv->request_id = g_timeout_add_seconds (1,
++                                                                   (GSourceFunc)dm_request_timeout_cb,
++                                                                   monitor);
++                break;
++        case GS_DM_KEEP_TIMER:
++                break;
+         }
++}
+ 
+-        return FALSE;
++/* Every release for a sleep: the cover first, if the lock is up. */
++static void
++let_sleep_go_on (GSMonitor *monitor)
++{
++        gs_manager_cover_for_sleep (monitor->priv->manager);
++        gs_listener_resume_suspend (monitor->priv->listener);
++}
++
++static void
++suspend_wait_end (GSMonitor *monitor,
++                  gboolean   release)
++{
++        if (monitor->priv->suspend_wait_id == 0)
++                return;
++
++        g_source_remove (monitor->priv->suspend_wait_id);
++        monitor->priv->suspend_wait_id = 0;
++
++        if (release)
++                let_sleep_go_on (monitor);
++}
++
++static gboolean
++suspend_wait_timeout_cb (GSMonitor *monitor)
++{
++        gs_debug ("No greeter within %d ms, letting the suspend go on", SUSPEND_WAIT_MS);
++        monitor->priv->suspend_wait_id = 0;
++        let_sleep_go_on (monitor);
++
++        return G_SOURCE_REMOVE;
+ }
+ 
+ static void
+ manager_activated_cb (GSManager *manager,
+                       GSMonitor *monitor)
+ {
+-        gs_listener_resume_suspend (monitor->priv->listener);
++        monitor->priv->mapped = TRUE;
++
++        /* The delay is kept while locked, until a sleep is announced. */
++        if (! monitor->priv->sleep_announced)
++                return;
++
++        suspend_wait_end (monitor, FALSE);
++        let_sleep_go_on (monitor);
+ }
+ 
+ static void
+ manager_switch_greeter_cb (GSManager *manager,
+                            GSMonitor *monitor)
+ {
+-        gs_listener_send_switch_greeter (monitor->priv->listener);
++        dm_request (monitor, GS_DM_REQUEST_SWITCH, TRUE);
+ }
+ 
+ static void
+@@ -150,9 +221,7 @@ manager_lock_cb (GSManager *manager,
+                 /* Add a 1s delay for VT switching.
+                  * This seems to preserved content exposure.
+                  */
+-                g_timeout_add_seconds (1,
+-                                       (GSourceFunc)gs_monitor_lock_session,
+-                                       monitor);
++                dm_request (monitor, GS_DM_REQUEST_LOCK, FALSE);
+         } else {
+                 gs_manager_show_content (monitor->priv->manager);
+         }
+@@ -174,6 +243,7 @@ conf_lock_on_suspend_cb (LLConfig    *co
+         if (lock_on_suspend) {
+                 gs_listener_delay_suspend (monitor->priv->listener);
+         } else {
++                suspend_wait_end (monitor, FALSE);
+                 gs_listener_resume_suspend (monitor->priv->listener);
+         }
+ }
+@@ -285,9 +355,7 @@ listener_lock_cb (GSListener *listener,
+                 /* Add a 1s delay for VT switching.
+                  * This seems to preserved content exposure.
+                  */
+-                g_timeout_add_seconds (1,
+-                                       (GSourceFunc)gs_monitor_lock_session,
+-                                       monitor);
++                dm_request (monitor, GS_DM_REQUEST_LOCK, FALSE);
+         } else {
+                 gs_manager_show_content (monitor->priv->manager);
+         }
+@@ -300,6 +368,17 @@ listener_session_switched_cb (GSListener
+ {
+         gs_debug ("Session switched: %d", active);
+         gs_manager_set_session_visible (monitor->priv->manager, active);
++        if (!active)
++                suspend_wait_end (monitor, TRUE);
++}
++
++static void
++listener_unlocked_inactive_cb (GSListener *listener,
++                               GSMonitor  *monitor)
++{
++        suspend_wait_end (monitor, TRUE);
++        if (monitor->priv->lock_on_suspend)
++                gs_listener_delay_suspend (monitor->priv->listener);
+ }
+ 
+ static gboolean
+@@ -329,6 +408,10 @@ listener_active_changed_cb (GSListener *
+         ret = TRUE;
+ 
+  done:
++        if (!active) {
++                monitor->priv->mapped = FALSE;
++                suspend_wait_end (monitor, TRUE);
++        }
+ 
+         return ret;
+ }
+@@ -338,6 +421,7 @@ listener_suspend_cb (GSListener *listene
+                      GSMonitor  *monitor)
+ {
+         gs_manager_set_sleep (monitor->priv->manager, TRUE);
++        monitor->priv->sleep_announced = TRUE;
+ 
+         if (! monitor->priv->lock_on_suspend)
+                 return;
+@@ -346,6 +430,28 @@ listener_suspend_cb (GSListener *listene
+          * This means that need tell the displaymanager to lock the session before it can unlock.
+          */
+         gs_monitor_lock_screen (monitor);
++
++        switch (gs_suspend_decide (gs_manager_get_active (monitor->priv->manager),
++                                   monitor->priv->mapped,
++                                   monitor->priv->suspend_wait_id != 0,
++                                   gs_manager_get_session_visible (monitor->priv->manager))) {
++        case GS_SUSPEND_RELEASE:
++                suspend_wait_end (monitor, FALSE);
++                let_sleep_go_on (monitor);
++                return;
++        case GS_SUSPEND_NOTHING:
++                return;
++        case GS_SUSPEND_LOCK_WAIT:
++                /* Not locked without the grab: lock through the display manager. */
++                dm_request (monitor, GS_DM_REQUEST_LOCK, TRUE);
++                break;
++        case GS_SUSPEND_WAIT:
++                break;
++        }
++
++        monitor->priv->suspend_wait_id = g_timeout_add (SUSPEND_WAIT_MS,
++                                                        (GSourceFunc)suspend_wait_timeout_cb,
++                                                        monitor);
+ }
+ 
+ static void
+@@ -353,6 +459,8 @@ listener_resume_cb (GSListener *listener
+                     GSMonitor  *monitor)
+ {
+         gs_manager_set_sleep (monitor->priv->manager, FALSE);
++        monitor->priv->sleep_announced = FALSE;
++        suspend_wait_end (monitor, FALSE);
+ 
+         if (! monitor->priv->lock_on_suspend)
+                 return;
+@@ -366,10 +474,11 @@ listener_resume_cb (GSListener *listener
+                 /* Add a 1s delay for resume to complete.
+                  * This seems to fix backlight issues.
+                  */
+-                g_timeout_add_seconds (1,
+-                                       (GSourceFunc)gs_monitor_switch_greeter,
+-                                       monitor);
++                dm_request (monitor, GS_DM_REQUEST_SWITCH, FALSE);
+         }
++
++        /* Last: it waits for logind. */
++        gs_listener_delay_suspend (monitor->priv->listener);
+ }
+ 
+ static void
+@@ -427,9 +536,7 @@ listener_lid_closed_cb (GSListener *list
+                 /* Add a 1s delay for resume to complete.
+                  * This seems to fix backlight issues.
+                  */
+-                g_timeout_add_seconds (1,
+-                                       (GSourceFunc)gs_monitor_lock_session,
+-                                       monitor);
++                dm_request (monitor, GS_DM_REQUEST_LOCK, FALSE);
+                 monitor->priv->perform_lock = FALSE;
+                 return;
+         }
+@@ -452,9 +559,7 @@ listener_lid_closed_cb (GSListener *list
+                 /* Add a 1s delay for resume to complete.
+                  * This seems to fix backlight issues.
+                  */
+-                g_timeout_add_seconds (1,
+-                                       (GSourceFunc)gs_monitor_switch_greeter,
+-                                       monitor);
++                dm_request (monitor, GS_DM_REQUEST_SWITCH, FALSE);
+         }
+ }
+ 
+@@ -472,7 +577,7 @@ listener_x11_blanking_changed_cb (GSList
+ 
+         /* If late locking is enabled only lock the session if the lid isn't closed. */
+         if (!active && !gs_listener_is_lid_closed (monitor->priv->listener) && monitor->priv->perform_lock) {
+-                gs_monitor_lock_session (monitor);
++                dm_request (monitor, GS_DM_REQUEST_LOCK, TRUE);
+                 monitor->priv->perform_lock = FALSE;
+         }
+ }
+@@ -483,6 +588,7 @@ disconnect_listener_signals (GSMonitor *
+         g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_locked_cb, monitor);
+         g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_lock_cb, monitor);
+         g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_session_switched_cb, monitor);
++        g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_unlocked_inactive_cb, monitor);
+         g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_active_changed_cb, monitor);
+         g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_suspend_cb, monitor);
+         g_signal_handlers_disconnect_by_func (monitor->priv->listener, listener_resume_cb, monitor);
+@@ -504,6 +610,8 @@ connect_listener_signals (GSMonitor *mon
+                           G_CALLBACK (listener_lock_cb), monitor);
+         g_signal_connect (monitor->priv->listener, "session-switched",
+                           G_CALLBACK (listener_session_switched_cb), monitor);
++        g_signal_connect (monitor->priv->listener, "unlocked-inactive",
++                          G_CALLBACK (listener_unlocked_inactive_cb), monitor);
+         g_signal_connect (monitor->priv->listener, "active-changed",
+                           G_CALLBACK (listener_active_changed_cb), monitor);
+         g_signal_connect (monitor->priv->listener, "suspend",
+@@ -581,6 +689,9 @@ gs_monitor_finalize (GObject *object)
+ 
+         g_return_if_fail (monitor->priv != NULL);
+ 
++        suspend_wait_end (monitor, FALSE);
++        if (monitor->priv->request_id != 0)
++                g_source_remove (monitor->priv->request_id);
+         disconnect_conf_signals (monitor);
+         disconnect_listener_signals (monitor);
+         disconnect_manager_signals (monitor);
+Index: light-locker-u8/src/test-grab-bounded.c
+===================================================================
+--- /dev/null
++++ light-locker-u8/src/test-grab-bounded.c
+@@ -0,0 +1,139 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A keyboard and pointer grab bounded in time
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <glib.h>
++
++#include "gs-grab-bounded.h"
++
++#define BUDGET 1000000
++#define STEP   100000
++
++/* A fake clock: each nap advances it; a grab is free from a given time on. */
++static gint64 clock_us;
++static gint64 keyboard_free_at;
++static gint64 mouse_free_at;
++static guint  keyboard_tries;
++static guint  mouse_tries;
++
++static gint64 fake_now (void) { return clock_us; }
++static void   fake_nap (gulong us) { clock_us += us; }
++
++static gint64 keyboard_try_us;
++
++static gboolean
++fake_keyboard (gpointer data)
++{
++        gboolean ready = clock_us >= keyboard_free_at;
++
++        keyboard_tries++;
++        clock_us += keyboard_try_us;
++        return ready;
++}
++
++static gboolean
++fake_mouse (gpointer data)
++{
++        mouse_tries++;
++        return clock_us >= mouse_free_at;
++}
++
++static void
++run (gint64 keyboard_at, gint64 mouse_at, gboolean *keyboard, gboolean *mouse)
++{
++        clock_us = 5000000;
++        keyboard_free_at = clock_us + keyboard_at;
++        mouse_free_at = clock_us + mouse_at;
++        keyboard_tries = mouse_tries = 0;
++        keyboard_try_us = 0;
++        gs_grab_bounded (fake_keyboard, fake_mouse, NULL, BUDGET, STEP,
++                         fake_now, fake_nap, keyboard, mouse);
++}
++
++static void
++test_both_free (void)
++{
++        gboolean k, m;
++
++        run (0, 0, &k, &m);
++        g_assert_true (k && m);
++        g_assert_cmpuint (keyboard_tries, ==, 1);
++        g_assert_cmpuint (mouse_tries, ==, 1);
++        g_assert_cmpint (clock_us, ==, 5000000);
++}
++
++static void
++test_keyboard_held_briefly (void)
++{
++        gboolean k, m;
++
++        run (300000, 0, &k, &m);
++        g_assert_true (k && m);
++        g_assert_cmpuint (keyboard_tries, ==, 4);
++}
++
++static void
++test_keyboard_held_too_long (void)
++{
++        gboolean k, m;
++
++        run (3000000, 0, &k, &m);
++        g_assert_false (k);
++        g_assert_false (m);
++        g_assert_cmpuint (mouse_tries, ==, 0);
++        /* bounded: no more than the budget */
++        g_assert_cmpint (clock_us - 5000000, <=, BUDGET);
++}
++
++static void
++test_pointer_tried_past_budget (void)
++{
++        gboolean k, m;
++
++        /* the keyboard frees at the very end and its try takes time: the
++         * pointer still gets a try past the budget */
++        clock_us = 5000000;
++        keyboard_free_at = clock_us + BUDGET;
++        mouse_free_at = clock_us;
++        keyboard_tries = mouse_tries = 0;
++        keyboard_try_us = 150000;
++        gs_grab_bounded (fake_keyboard, fake_mouse, NULL, BUDGET, STEP,
++                         fake_now, fake_nap, &k, &m);
++        g_assert_true (k);
++        g_assert_true (m);
++        g_assert_cmpuint (mouse_tries, ==, 1);
++        g_assert_cmpint (clock_us - 5000000, >, BUDGET);
++}
++
++static void
++test_pointer_held_too_long (void)
++{
++        gboolean k, m;
++
++        run (0, 3000000, &k, &m);
++        g_assert_true (k);
++        g_assert_false (m);
++        g_assert_cmpint (clock_us - 5000000, <=, BUDGET);
++}
++
++int
++main (int argc, char **argv)
++{
++        g_test_init (&argc, &argv, NULL);
++
++        g_test_add_func ("/grab-bounded/both-free", test_both_free);
++        g_test_add_func ("/grab-bounded/keyboard-held-briefly", test_keyboard_held_briefly);
++        g_test_add_func ("/grab-bounded/keyboard-held-too-long", test_keyboard_held_too_long);
++        g_test_add_func ("/grab-bounded/pointer-tried-past-budget", test_pointer_tried_past_budget);
++        g_test_add_func ("/grab-bounded/pointer-held-too-long", test_pointer_held_too_long);
++
++        return g_test_run ();
++}
+Index: light-locker-u8/src/gs-dm-request.c
+===================================================================
+--- /dev/null
++++ light-locker-u8/src/gs-dm-request.c
+@@ -0,0 +1,50 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Requests to the display manager, and the suspend delay
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include "gs-dm-request.h"
++
++/* One pending request at a time: a new one joins it and does not restart
++ * its timer, so repeated requests cannot push the lock away. */
++GSDMAction
++gs_dm_request_join (GSDMRequest *pending,
++                    GSDMRequest  request,
++                    gboolean     now,
++                    gboolean     timer_running)
++{
++        if (request > *pending)
++                *pending = request;
++
++        if (now)
++                return GS_DM_FIRE;
++
++        return timer_running ? GS_DM_KEEP_TIMER : GS_DM_START_TIMER;
++}
++
++/* On an announced sleep, with lock-on-suspend set: every answer either lets
++ * the sleep go on or leaves the wait armed, whose end lets it go on. */
++GSSuspendAction
++gs_suspend_decide (gboolean active,
++                   gboolean mapped,
++                   gboolean wait_armed,
++                   gboolean visible)
++{
++        if (active && mapped)
++                return GS_SUSPEND_RELEASE;
++
++        if (wait_armed)
++                return GS_SUSPEND_NOTHING;
++
++        if (!active && !visible)
++                return GS_SUSPEND_RELEASE;
++
++        return active ? GS_SUSPEND_WAIT : GS_SUSPEND_LOCK_WAIT;
++}
+Index: light-locker-u8/src/gs-dm-request.h
+===================================================================
+--- /dev/null
++++ light-locker-u8/src/gs-dm-request.h
+@@ -0,0 +1,53 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Requests to the display manager, and the suspend delay
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef __GS_DM_REQUEST_H
++#define __GS_DM_REQUEST_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++/* Ordered: a stronger request takes the place of a weaker one. */
++typedef enum
++{
++        GS_DM_REQUEST_NONE,
++        GS_DM_REQUEST_SWITCH,
++        GS_DM_REQUEST_LOCK
++} GSDMRequest;
++
++typedef enum
++{
++        GS_DM_FIRE,             /* send the pending request now */
++        GS_DM_START_TIMER,      /* start the one timer */
++        GS_DM_KEEP_TIMER        /* a timer runs already, leave it */
++} GSDMAction;
++
++GSDMAction gs_dm_request_join (GSDMRequest *pending,
++                               GSDMRequest  request,
++                               gboolean     now,
++                               gboolean     timer_running);
++
++typedef enum
++{
++        GS_SUSPEND_RELEASE,     /* let the sleep go on now */
++        GS_SUSPEND_WAIT,        /* arm the wait */
++        GS_SUSPEND_LOCK_WAIT,   /* send a lock now and arm the wait */
++        GS_SUSPEND_NOTHING      /* the wait is armed already */
++} GSSuspendAction;
++
++GSSuspendAction gs_suspend_decide (gboolean active,
++                                   gboolean mapped,
++                                   gboolean wait_armed,
++                                   gboolean visible);
++
++G_END_DECLS
++
++#endif /* __GS_DM_REQUEST_H */
+Index: light-locker-u8/src/gs-manager.c
+===================================================================
+--- light-locker-u8.orig/src/gs-manager.c
++++ light-locker-u8/src/gs-manager.c
+@@ -737,6 +737,15 @@ gs_manager_set_session_visible (GSManage
+         }
+ }
+ 
++/* Before a sleep is let go on: the cover, if a sleep is pending and the lock is up */
++void
++gs_manager_cover_for_sleep (GSManager *manager)
++{
++        if (manager->priv->cover != NULL && gs_cover_get_sleep (manager->priv->cover)) {
++                gs_manager_cover (manager);
++        }
++}
++
+ void
+ gs_manager_set_sleep (GSManager *manager,
+                       gboolean   sleep)
+Index: light-locker-u8/src/gs-manager.h
+===================================================================
+--- light-locker-u8.orig/src/gs-manager.h
++++ light-locker-u8/src/gs-manager.h
+@@ -68,6 +68,8 @@ void        gs_manager_set_sleep
+ 
+ void        gs_manager_uncover              (GSManager  *manager);
+ 
++void        gs_manager_cover_for_sleep      (GSManager  *manager);
++
+ void        gs_manager_set_blank_screen     (GSManager  *manager,
+                                              gboolean    active);
+ 
+Index: light-locker-u8/src/test-dm-request.c
+===================================================================
+--- /dev/null
++++ light-locker-u8/src/test-dm-request.c
+@@ -0,0 +1,126 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Requests to the display manager, and the suspend delay
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <glib.h>
++
++#include "gs-dm-request.h"
++
++static void
++test_first_request_starts_timer (void)
++{
++        GSDMRequest pending = GS_DM_REQUEST_NONE;
++
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_LOCK, FALSE, FALSE), ==, GS_DM_START_TIMER);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++}
++
++static void
++test_second_request_keeps_timer (void)
++{
++        GSDMRequest pending = GS_DM_REQUEST_LOCK;
++
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_LOCK, FALSE, TRUE), ==, GS_DM_KEEP_TIMER);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++}
++
++static void
++test_lock_wins_over_switch (void)
++{
++        GSDMRequest pending = GS_DM_REQUEST_SWITCH;
++
++        gs_dm_request_join (&pending, GS_DM_REQUEST_LOCK, FALSE, TRUE);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++
++        gs_dm_request_join (&pending, GS_DM_REQUEST_SWITCH, FALSE, TRUE);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++}
++
++static void
++test_now_takes_the_pending_one (void)
++{
++        GSDMRequest pending = GS_DM_REQUEST_LOCK;
++
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_SWITCH, TRUE, TRUE), ==, GS_DM_FIRE);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++
++        pending = GS_DM_REQUEST_NONE;
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_LOCK, TRUE, FALSE), ==, GS_DM_FIRE);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++}
++
++static void
++test_every_pair_of_kinds (void)
++{
++        GSDMRequest kinds[] = { GS_DM_REQUEST_SWITCH, GS_DM_REQUEST_LOCK };
++        guint i, j;
++
++        for (i = 0; i < G_N_ELEMENTS (kinds); i++) {
++                for (j = 0; j < G_N_ELEMENTS (kinds); j++) {
++                        GSDMRequest pending = GS_DM_REQUEST_NONE;
++
++                        g_assert_cmpint (gs_dm_request_join (&pending, kinds[i], FALSE, FALSE), ==, GS_DM_START_TIMER);
++                        g_assert_cmpint (gs_dm_request_join (&pending, kinds[j], FALSE, TRUE), ==, GS_DM_KEEP_TIMER);
++                        g_assert_cmpint (pending, ==, MAX (kinds[i], kinds[j]));
++                }
++        }
++}
++
++static void
++test_suspend_cases (void)
++{
++        /* active, mapped, wait armed, visible */
++        g_assert_cmpint (gs_suspend_decide (TRUE, TRUE, FALSE, TRUE), ==, GS_SUSPEND_RELEASE);
++        g_assert_cmpint (gs_suspend_decide (TRUE, TRUE, TRUE, TRUE), ==, GS_SUSPEND_RELEASE);
++        g_assert_cmpint (gs_suspend_decide (TRUE, FALSE, FALSE, TRUE), ==, GS_SUSPEND_WAIT);
++        g_assert_cmpint (gs_suspend_decide (TRUE, FALSE, FALSE, FALSE), ==, GS_SUSPEND_WAIT);
++        g_assert_cmpint (gs_suspend_decide (TRUE, FALSE, TRUE, TRUE), ==, GS_SUSPEND_NOTHING);
++        g_assert_cmpint (gs_suspend_decide (FALSE, FALSE, FALSE, FALSE), ==, GS_SUSPEND_RELEASE);
++        g_assert_cmpint (gs_suspend_decide (FALSE, FALSE, FALSE, TRUE), ==, GS_SUSPEND_LOCK_WAIT);
++        g_assert_cmpint (gs_suspend_decide (FALSE, FALSE, TRUE, TRUE), ==, GS_SUSPEND_NOTHING);
++}
++
++/* Every input lets the sleep go on now or leaves a wait armed. */
++static void
++test_suspend_never_holds (void)
++{
++        guint bits;
++
++        for (bits = 0; bits < 16; bits++) {
++                gboolean active = bits & 1, mapped = (bits >> 1) & 1;
++                gboolean armed = (bits >> 2) & 1, visible = (bits >> 3) & 1;
++                GSSuspendAction a = gs_suspend_decide (active, mapped, armed, visible);
++
++                if (a == GS_SUSPEND_NOTHING)
++                        g_assert_true (armed);
++                else
++                        g_assert_true (a == GS_SUSPEND_RELEASE || a == GS_SUSPEND_WAIT || a == GS_SUSPEND_LOCK_WAIT);
++                /* a lock is asked for only without a lock, and never for an unseen session */
++                if (a == GS_SUSPEND_LOCK_WAIT)
++                        g_assert_true (!active && visible);
++        }
++}
++
++int
++main (int argc, char **argv)
++{
++        g_test_init (&argc, &argv, NULL);
++
++        g_test_add_func ("/dm-request/first-starts-timer", test_first_request_starts_timer);
++        g_test_add_func ("/dm-request/second-keeps-timer", test_second_request_keeps_timer);
++        g_test_add_func ("/dm-request/lock-wins", test_lock_wins_over_switch);
++        g_test_add_func ("/dm-request/now-takes-pending", test_now_takes_the_pending_one);
++        g_test_add_func ("/dm-request/every-pair", test_every_pair_of_kinds);
++        g_test_add_func ("/suspend/cases", test_suspend_cases);
++        g_test_add_func ("/suspend/never-holds", test_suspend_never_holds);
++
++        return g_test_run ();
++}
