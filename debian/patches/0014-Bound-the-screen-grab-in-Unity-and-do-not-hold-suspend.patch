@@ -19,10 +19,11 @@ start a timer each: one request is pending at a time, a new one joins it
 without restarting its timer, and a lock takes the place of a switch.
 The timer is removed with the monitor.
 
-The suspend delay is now given up only for an announced sleep: at once
-when the lock window is up, else when it comes up, when the session is
-switched away or after 2 s; at once when the session is not visible and
-there is no lock. On a suspend whose lock could not grab, light-locker
+The suspend delay is no longer given up when the lock window is mapped,
+only for an announced sleep: at once when the lock window is up, else
+when it comes up, when the session is switched away or unlocked, or
+after 2 s; at once when the session is not visible and there is no
+lock. Switching lock-on-suspend off gives it up, as before. On a suspend whose lock could not grab, light-locker
 locks through the display manager first. The delay is taken again on
 resume and when logind unlocks the session while light-locker is not
 active. It is never taken twice. This is on every desktop.
@@ -545,9 +546,9 @@ Index: light-locker-u8/src/gs-monitor.c
 +listener_unlocked_inactive_cb (GSListener *listener,
 +                               GSMonitor  *monitor)
 +{
-+        suspend_wait_end (monitor, TRUE);
 +        if (monitor->priv->lock_on_suspend)
 +                gs_listener_delay_suspend (monitor->priv->listener);
++        suspend_wait_end (monitor, TRUE);
  }
  
  static gboolean
@@ -975,7 +976,7 @@ Index: light-locker-u8/src/test-dm-request.c
 ===================================================================
 --- /dev/null
 +++ light-locker-u8/src/test-dm-request.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,129 @@
 +/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
 + *
 + * Requests to the display manager, and the suspend delay
@@ -1084,6 +1085,9 @@ Index: light-locker-u8/src/test-dm-request.c
 +                /* a lock is asked for only without a lock, and never for an unseen session */
 +                if (a == GS_SUSPEND_LOCK_WAIT)
 +                        g_assert_true (!active && visible);
++                /* let go only with the lock window up, or with no lock and no session to see */
++                if (a == GS_SUSPEND_RELEASE)
++                        g_assert_true ((active && mapped) || (!active && !visible));
 +        }
 +}
 +

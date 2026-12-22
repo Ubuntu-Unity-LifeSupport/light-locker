@@ -1,7 +1,7 @@
 light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
 
   * d/p/0014: in a Unity session the screen grab is tried for at most 1 s.
-    Requests to the display manager are made one at a time. The suspend
+    One request to the display manager is pending at a time. The suspend
     delay is held while locked and given up only when a sleep is announced,
     once it is safe; it is taken again on resume. On a suspend whose lock
     could not grab, light-locker locks through the display manager.
