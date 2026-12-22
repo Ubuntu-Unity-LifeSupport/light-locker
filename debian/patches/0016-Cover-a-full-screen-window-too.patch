@@ -1,0 +1,294 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 22 Dec 2026 15:19:49 +0000
+Subject: Cover a full-screen window too
+
+compiz cuts a full-screen window that it does not composite out of its
+output window, and the cover with it. If the output window has a shape, set
+a full one while the cover is shown and put the old one back afterwards,
+unless someone else has set another in the meantime.
+
+Forwarded: no
+Last-Update: 2026-12-22
+---
+Index: light-locker/src/gs-cover-x11.c
+===================================================================
+--- light-locker.orig/src/gs-cover-x11.c
++++ light-locker/src/gs-cover-x11.c
+@@ -36,6 +36,15 @@
+         gboolean sleep;
+         guint    ticks;
+         guint    tick_id;
++
++        /* The overlay window's own shape, while ours is set */
++        gboolean      shape_set;
++        int           shape_event;
++        gboolean      shape_changed;    /* by the compositing manager */
++        unsigned long shape_serial;
++        XRectangle   *shape;
++        int           n_shape;
++        int           shape_ordering;
+ };
+ 
+ static Display *
+@@ -100,6 +109,96 @@
+         return n > 0;
+ }
+ 
++static Bool
++is_shape_event (Display *display,
++                XEvent  *event,
++                XPointer data)
++{
++        GSCover     *cover = (GSCover *) data;
++        XShapeEvent *shape = (XShapeEvent *) event;
++
++        return event->type == cover->shape_event
++               && shape->window == cover->overlay
++               && shape->kind == ShapeBounding;
++}
++
++static GdkFilterReturn
++shape_filter (GdkXEvent *xevent,
++              GdkEvent  *event,
++              gpointer   data)
++{
++        GSCover *cover = data;
++
++        if (is_shape_event (cover_display (), xevent, data)
++            && ((XEvent *) xevent)->xany.serial > cover->shape_serial) {
++                cover->shape_changed = TRUE;
++        }
++
++        return GDK_FILTER_CONTINUE;
++}
++
++/* While a full-screen window is shown without compositing, compiz cuts it
++ * out of the overlay window, and the cover with it. */
++static void
++set_full_shape (GSCover *cover)
++{
++        Display     *display = cover_display ();
++        XRectangle   all = { 0, 0, G_MAXINT16, G_MAXINT16 };
++        Bool         shaped = False;
++        Bool         clipped;
++        int          x, y;
++        unsigned int w, h;
++        int          error_base;
++
++        if (! XShapeQueryExtension (display, &cover->shape_event, &error_base)
++            || ! XShapeQueryExtents (display, cover->overlay,
++                                     &shaped, &x, &y, &w, &h,
++                                     &clipped, &x, &y, &w, &h)
++            || ! shaped) {
++                return;
++        }
++
++        cover->shape_event += ShapeNotify;
++        cover->shape = XShapeGetRectangles (display, cover->overlay, ShapeBounding,
++                                            &cover->n_shape, &cover->shape_ordering);
++        XShapeSelectInput (display, cover->overlay, ShapeNotifyMask);
++        cover->shape_serial = NextRequest (display);
++        /* Not None: removing no shape sends no ShapeNotify */
++        XShapeCombineRectangles (display, cover->overlay, ShapeBounding, 0, 0,
++                                 &all, 1, ShapeSet, Unsorted);
++        cover->shape_changed = FALSE;
++        cover->shape_set = TRUE;
++        gdk_window_add_filter (NULL, shape_filter, cover);
++}
++
++static void
++restore_shape (GSCover *cover)
++{
++        Display *display = cover_display ();
++        XEvent   event;
++
++        if (! cover->shape_set) {
++                return;
++        }
++
++        gdk_window_remove_filter (NULL, shape_filter, cover);
++        XSync (display, False);
++        while (XCheckIfEvent (display, &event, is_shape_event, (XPointer) cover)) {
++                if (event.xany.serial > cover->shape_serial) {
++                        cover->shape_changed = TRUE;
++                }
++        }
++        XShapeSelectInput (display, cover->overlay, 0);
++        if (! cover->shape_changed) {
++                XShapeCombineRectangles (display, cover->overlay, ShapeBounding, 0, 0,
++                                         cover->shape, cover->n_shape,
++                                         ShapeSet, cover->shape_ordering);
++        }
++
++        g_clear_pointer (&cover->shape, XFree);
++        cover->shape_set = FALSE;
++}
++
+ /* The compositing manager does not notice that the cover is gone. */
+ static void
+ repaint (void)
+@@ -147,10 +246,12 @@
+         }
+ 
+         gdk_x11_display_error_trap_push (gdk_display_get_default ());
++        gdk_x11_grab_server ();
+ 
+         cover->overlay = XCompositeGetOverlayWindow (display, DefaultRootWindow (display));
+         /* Unity's compiz gives all input to the windows below. */
+         if (cover->overlay != None && ! takes_input (cover->overlay)) {
++                set_full_shape (cover);
+                 attrs.background_pixel = BlackPixel (display, DefaultScreen (display));
+                 attrs.override_redirect = True;
+                 cover->window = XCreateWindow (display, cover->overlay,
+@@ -163,6 +264,7 @@
+                 XMapRaised (display, cover->window);
+         }
+ 
++        gdk_x11_ungrab_server ();
+         if (gdk_x11_display_error_trap_pop (gdk_display_get_default ()) != 0 || cover->window == None) {
+                 gs_debug ("No cover");
+                 gs_cover_hide (cover);
+@@ -189,11 +291,13 @@
+         }
+ 
+         gdk_x11_display_error_trap_push (gdk_display_get_default ());
++        gdk_x11_grab_server ();
+ 
+         if (cover->window != None) {
+                 XDestroyWindow (display, cover->window);
+                 gs_debug ("Cover hidden");
+         }
++        restore_shape (cover);
+         XCompositeReleaseOverlayWindow (display, DefaultRootWindow (display));
+         if (cover->window != None) {
+                 repaint ();
+@@ -201,6 +305,7 @@
+         cover->window = None;
+         cover->overlay = None;
+ 
++        gdk_x11_ungrab_server ();
+         gdk_x11_display_error_trap_pop_ignored (gdk_display_get_default ());
+         XSync (display, False);
+ }
+Index: light-locker/src/test-cover.c
+===================================================================
+--- light-locker.orig/src/test-cover.c
++++ light-locker/src/test-cover.c
+@@ -395,6 +395,107 @@
+         g_assert_cmpint (repaints (f), ==, 0);
+ }
+ 
++static gboolean
++is_shaped (Fixture *f)
++{
++        Bool         bounding = False, clip;
++        int          x, y;
++        unsigned int w, h;
++
++        g_assert (XShapeQueryExtents (f->display, f->overlay,
++                                      &bounding, &x, &y, &w, &h, &clip, &x, &y, &w, &h));
++        return bounding;
++}
++
++static gboolean
++is_full (Fixture *f)
++{
++        XRectangle *rects;
++        int         n = 0, ordering;
++        gboolean    full;
++
++        rects = XShapeGetRectangles (f->display, f->overlay, ShapeBounding, &n, &ordering);
++        full = n == 1 && rects[0].x == 0 && rects[0].y == 0
++               && rects[0].width >= 800 && rects[0].height >= 600;
++        if (rects != NULL) {
++                XFree (rects);
++        }
++        return full;
++}
++
++static int
++shape_rectangles (Fixture *f)
++{
++        XRectangle *rects;
++        int         n = -1, ordering;
++
++        rects = XShapeGetRectangles (f->display, f->overlay, ShapeBounding, &n, &ordering);
++        if (rects != NULL) {
++                XFree (rects);
++        }
++        return n;
++}
++
++/* compiz over a full-screen window it does not composite */
++static void
++cut_out (Fixture *f)
++{
++        XShapeCombineRectangles (f->display, f->overlay, ShapeBounding, 0, 0, NULL, 0, ShapeSet, Unsorted);
++        XSync (f->display, False);
++}
++
++static void
++test_shape_untouched (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_assert (! is_shaped (f));
++        gs_manager_set_active (f->manager, FALSE);
++        g_assert (! is_shaped (f));
++}
++
++static void
++test_shape_restored (Fixture *f, gconstpointer data)
++{
++        XRectangle rects[2] = { { 0, 0, 800, 100 }, { 0, 500, 800, 100 } };
++
++        cut_out (f);
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_assert (cover (f) != None);
++        g_assert (is_full (f));
++        gs_manager_set_active (f->manager, FALSE);
++        g_assert (is_shaped (f));
++        g_assert_cmpint (shape_rectangles (f), ==, 0);
++
++        XShapeCombineRectangles (f->display, f->overlay, ShapeBounding, 0, 0, rects, 2, ShapeSet, Unsorted);
++        XSync (f->display, False);
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_assert (is_full (f));
++        spin (TICKS (2));
++        gs_manager_set_active (f->manager, FALSE);
++        g_assert_cmpint (shape_rectangles (f), ==, 2);
++}
++
++/* once with the event still in the queue, once after the main loop has seen it */
++static void
++test_shape_set_by_others (Fixture *f, gconstpointer data)
++{
++        guint i;
++
++        for (i = 0; i < 2; i++) {
++                cut_out (f);
++                gs_manager_set_active (f->manager, TRUE);
++                leave (f);
++                XShapeCombineMask (f->display, f->overlay, ShapeBounding, 0, 0, None, ShapeSet);
++                XSync (f->display, False);
++                spin (i * TICKS (1));
++                gs_manager_set_active (f->manager, FALSE);
++                g_assert (! is_shaped (f));
++        }
++}
++
+ static void
+ test_other_desktop (Fixture *f, gconstpointer data)
+ {
+@@ -448,6 +549,9 @@
+         ADD ("compositing-manager-goes", NULL, test_compositing_manager_goes);
+         ADD ("overlay-released", NULL, test_overlay_released);
+         ADD ("overlay-with-input", NULL, test_overlay_with_input);
++        ADD ("shape-untouched", NULL, test_shape_untouched);
++        ADD ("shape-restored", NULL, test_shape_restored);
++        ADD ("shape-set-by-others", NULL, test_shape_set_by_others);
+         ADD ("other-desktop", "XFCE", test_other_desktop);
+         ADD ("failed-grab", NULL, test_failed_grab);
+ 

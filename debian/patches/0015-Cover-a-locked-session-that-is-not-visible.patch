@@ -1,0 +1,1008 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 22 Dec 2026 15:19:49 +0000
+Subject: Cover a locked Unity session while it is not visible
+
+While the session is not visible, or a suspend is under way, the
+compositing manager may not be able to draw the lock window. While the
+session is locked, put a black window above the compositing manager's
+output: the X server paints it by itself. It takes no input.
+
+It is shown when the session is locked while not visible or with a sleep
+announced, and whenever a locked session leaves or a sleep is announced.
+It goes on the unlock, without a compositing manager, or about 4 s after
+the session has come back: going back to the locked session thus shows up to
+about 4 s of black before the lock text. That limit reads the X server's own
+XFree86_has_VT, so it needs no signal from logind. The compositing manager
+is told to repaint each time.
+
+Only in a Unity session. Locking itself is not changed.
+
+The cases in test-cover run GSManager against a stand-in compositing
+manager; they need an X server.
+
+Forwarded: no
+Last-Update: 2026-12-22
+---
+Index: light-locker/configure.ac
+===================================================================
+--- light-locker.orig/configure.ac
++++ light-locker/configure.ac
+@@ -76,6 +76,8 @@
+ AC_SUBST(LIGHT_LOCKER_CFLAGS)
+ AC_SUBST(LIGHT_LOCKER_LIBS)
+ 
++PKG_CHECK_MODULES(XCOMPOSITE, xcomposite xext)
++
+ PKG_CHECK_MODULES(LIGHT_LOCKER_COMMAND,
+         gio-2.0 >= $GLIB_REQUIRED_VERSION
+         gobject-2.0 >= $GLIB_REQUIRED_VERSION)
+Index: light-locker/src/Makefile.am
+===================================================================
+--- light-locker.orig/src/Makefile.am
++++ light-locker/src/Makefile.am
+@@ -94,6 +94,8 @@
+ 	gs-grab.h		\
+ 	gs-content.c		\
+ 	gs-content.h		\
++	gs-cover-x11.c		\
++	gs-cover.h		\
+ 	$(listener_extra_sources)	\
+ 	$(BUILT_SOURCES)	\
+ 	$(NULL)
+@@ -102,6 +104,7 @@
+ 	$(LIGHT_LOCKER_LIBS)	\
+ 	$(SAVER_LIBS)			\
+ 	$(SYSTEMD_LIBS)                 \
++	$(XCOMPOSITE_LIBS)	\
+ 	$(NULL)
+ 
+ light_locker_LDFLAGS = -export-dynamic
+@@ -119,7 +122,7 @@
+ 	$(SAVER_LIBS)			\
+ 	$(NULL)
+ 
+-check_PROGRAMS = test-listener-inhibit test-lock-after
++check_PROGRAMS = test-listener-inhibit test-lock-after test-cover
+ TESTS = $(check_PROGRAMS)
+ 
+ test_listener_inhibit_SOURCES =	\
+@@ -155,6 +158,34 @@
+ 	$(LIGHT_LOCKER_LIBS)	\
+ 	$(NULL)
+ 
++test_cover_SOURCES =		\
++	test-cover.c		\
++	gs-cover-x11.c		\
++	gs-cover.h		\
++	gs-manager.c		\
++	gs-manager.h		\
++	gs-window-x11.c		\
++	gs-window.h		\
++	gs-grab-x11.c		\
++	gs-grab.h		\
++	gs-content.c		\
++	gs-content.h		\
++	gs-lock-after.c		\
++	gs-lock-after.h		\
++	gs-debug.c		\
++	gs-debug.h		\
++	$(BUILT_SOURCES)	\
++	$(NULL)
++
++# short ticks
++test_cover_CPPFLAGS = $(AM_CPPFLAGS) -DGS_COVER_TICK=100
++
++test_cover_LDADD =		\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(SAVER_LIBS)		\
++	$(XCOMPOSITE_LIBS)	\
++	$(NULL)
++
+ EXTRA_DIST =				\
+ 	debug-screensaver.sh		\
+ 	gs-marshal.list			\
+Index: light-locker/src/gs-cover-x11.c
+===================================================================
+--- /dev/null
++++ light-locker/src/gs-cover-x11.c
+@@ -0,0 +1,233 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A black window above the compositing manager's output
++ *
++ * The X server paints it by itself, also while the compositing manager
++ * cannot draw because the session is not visible or is being suspended.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <gdk/gdk.h>
++#include <gdk/gdkx.h>
++#include <X11/Xatom.h>
++#include <X11/extensions/shape.h>
++#include <X11/extensions/Xcomposite.h>
++
++#include "gs-cover.h"
++#include "gs-debug.h"
++
++/* Ticks are counted, not time: a suspend may pass between two of them. */
++#ifndef GS_COVER_TICK
++#define GS_COVER_TICK           500     /* ms */
++#endif
++#define GS_COVER_TICKS          8
++#define GS_COVER_TICKS_SLEEP    20
++
++struct _GSCover
++{
++        Window   overlay;
++        Window   window;
++        gboolean sleep;
++        guint    ticks;
++        guint    tick_id;
++};
++
++static Display *
++cover_display (void)
++{
++        return GDK_DISPLAY_XDISPLAY (gdk_display_get_default ());
++}
++
++static gboolean
++has_compositing_manager (void)
++{
++        char    *name;
++        gboolean res;
++
++        name = g_strdup_printf ("_NET_WM_CM_S%d", DefaultScreen (cover_display ()));
++        res = XGetSelectionOwner (cover_display (),
++                                  XInternAtom (cover_display (), name, False)) != None;
++        g_free (name);
++
++        return res;
++}
++
++/* The X server's own record of whether it has the VT.  Without it the
++ * session counts as visible. */
++gboolean
++gs_cover_has_vt (void)
++{
++        Atom           type = None;
++        int            format = 0;
++        unsigned long  n = 0;
++        unsigned long  left;
++        unsigned char *data = NULL;
++        gboolean       res = TRUE;
++
++        if (XGetWindowProperty (cover_display (),
++                                DefaultRootWindow (cover_display ()),
++                                XInternAtom (cover_display (), "XFree86_has_VT", False),
++                                0, 1, False, XA_INTEGER,
++                                &type, &format, &n, &left, &data) == Success
++            && type == XA_INTEGER && format == 32 && n == 1) {
++                res = *(long *) data != 0;
++        }
++        if (data != NULL) {
++                XFree (data);
++        }
++
++        return res;
++}
++
++static gboolean
++takes_input (Window window)
++{
++        XRectangle *rects;
++        int         n = 0;
++        int         ordering;
++
++        rects = XShapeGetRectangles (cover_display (), window, ShapeInput, &n, &ordering);
++        if (rects != NULL) {
++                XFree (rects);
++        }
++
++        return n > 0;
++}
++
++/* The compositing manager does not notice that the cover is gone. */
++static void
++repaint (void)
++{
++        Display *display = cover_display ();
++        XEvent   event = { 0 };
++
++        event.xexpose.type = Expose;
++        event.xexpose.window = DefaultRootWindow (display);
++        event.xexpose.width = DisplayWidth (display, DefaultScreen (display));
++        event.xexpose.height = DisplayHeight (display, DefaultScreen (display));
++        XSendEvent (display, event.xexpose.window, False, ExposureMask, &event);
++}
++
++static gboolean
++cover_tick (GSCover *cover)
++{
++        if (has_compositing_manager ()) {
++                if (! gs_cover_has_vt ()) {
++                        cover->ticks = 0;
++                        return TRUE;
++                }
++
++                cover->ticks++;
++                if (cover->ticks < (cover->sleep ? GS_COVER_TICKS_SLEEP : GS_COVER_TICKS)) {
++                        return TRUE;
++                }
++        }
++
++        cover->tick_id = 0;
++        cover->sleep = FALSE;
++        gs_cover_hide (cover);
++
++        return FALSE;
++}
++
++void
++gs_cover_show (GSCover *cover)
++{
++        Display             *display = cover_display ();
++        XSetWindowAttributes attrs = { 0 };
++
++        if (cover->window != None || ! has_compositing_manager ()) {
++                return;
++        }
++
++        gdk_x11_display_error_trap_push (gdk_display_get_default ());
++
++        cover->overlay = XCompositeGetOverlayWindow (display, DefaultRootWindow (display));
++        /* Unity's compiz gives all input to the windows below. */
++        if (cover->overlay != None && ! takes_input (cover->overlay)) {
++                attrs.background_pixel = BlackPixel (display, DefaultScreen (display));
++                attrs.override_redirect = True;
++                cover->window = XCreateWindow (display, cover->overlay,
++                                               0, 0,
++                                               G_MAXINT16, G_MAXINT16, /* also after a resize */
++                                               0, CopyFromParent, InputOutput, CopyFromParent,
++                                               CWBackPixel | CWOverrideRedirect, &attrs);
++                XShapeCombineRectangles (display, cover->window, ShapeInput,
++                                         0, 0, NULL, 0, ShapeSet, Unsorted);
++                XMapRaised (display, cover->window);
++        }
++
++        if (gdk_x11_display_error_trap_pop (gdk_display_get_default ()) != 0 || cover->window == None) {
++                gs_debug ("No cover");
++                gs_cover_hide (cover);
++                return;
++        }
++
++        gs_debug ("Cover shown");
++        cover->ticks = 0;
++        cover->tick_id = g_timeout_add (GS_COVER_TICK, (GSourceFunc) cover_tick, cover);
++}
++
++void
++gs_cover_hide (GSCover *cover)
++{
++        Display *display = cover_display ();
++
++        if (cover->overlay == None) {
++                return;
++        }
++
++        if (cover->tick_id != 0) {
++                g_source_remove (cover->tick_id);
++                cover->tick_id = 0;
++        }
++
++        gdk_x11_display_error_trap_push (gdk_display_get_default ());
++
++        if (cover->window != None) {
++                XDestroyWindow (display, cover->window);
++                gs_debug ("Cover hidden");
++        }
++        XCompositeReleaseOverlayWindow (display, DefaultRootWindow (display));
++        if (cover->window != None) {
++                repaint ();
++        }
++        cover->window = None;
++        cover->overlay = None;
++
++        gdk_x11_display_error_trap_pop_ignored (gdk_display_get_default ());
++        XSync (display, False);
++}
++
++void
++gs_cover_set_sleep (GSCover *cover,
++                    gboolean sleep)
++{
++        cover->sleep = sleep;
++        cover->ticks = 0;
++}
++
++gboolean
++gs_cover_get_sleep (GSCover *cover)
++{
++        return cover->sleep;
++}
++
++GSCover *
++gs_cover_new (void)
++{
++        return g_new0 (GSCover, 1);
++}
++
++void
++gs_cover_free (GSCover *cover)
++{
++        gs_cover_hide (cover);
++        g_free (cover);
++}
+Index: light-locker/src/gs-cover.h
+===================================================================
+--- /dev/null
++++ light-locker/src/gs-cover.h
+@@ -0,0 +1,34 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A black window above the compositing manager's output
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef __GS_COVER_H
++#define __GS_COVER_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++typedef struct _GSCover GSCover;
++
++GSCover    *gs_cover_new        (void);
++void        gs_cover_free       (GSCover *cover);
++
++void        gs_cover_show       (GSCover *cover);
++void        gs_cover_hide       (GSCover *cover);
++
++void        gs_cover_set_sleep  (GSCover *cover,
++                                 gboolean sleep);
++gboolean    gs_cover_get_sleep  (GSCover *cover);
++
++gboolean    gs_cover_has_vt     (void);
++
++G_END_DECLS
++
++#endif /* __GS_COVER_H */
+Index: light-locker/src/gs-manager.c
+===================================================================
+--- light-locker.orig/src/gs-manager.c
++++ light-locker/src/gs-manager.c
+@@ -30,6 +30,8 @@
+ #include "gs-window.h"
+ #include "gs-grab.h"
+ #include "gs-content.h"
++#include "gs-cover.h"
++#include "gs-lock-after.h"
+ #include "gs-debug.h"
+ 
+ static void gs_manager_class_init (GSManagerClass *klass);
+@@ -56,6 +58,7 @@
+         guint        lock_timeout_id;
+ 
+         GSGrab      *grab;
++        GSCover     *cover;     /* NULL outside a Unity session */
+ };
+ 
+ enum {
+@@ -169,6 +172,9 @@
+         manager->priv = GS_MANAGER_GET_PRIVATE (manager);
+ 
+         manager->priv->grab = gs_grab_new ();
++        if (gs_desktop_is_unity (g_getenv ("XDG_CURRENT_DESKTOP"))) {
++                manager->priv->cover = gs_cover_new ();
++        }
+ 
+         /* Assume we are the visible session on start. */
+         manager->priv->visible = TRUE;
+@@ -515,6 +521,8 @@
+ 
+         g_return_if_fail (manager->priv != NULL);
+ 
++        g_clear_pointer (&manager->priv->cover, gs_cover_free);
++
+         gs_grab_release (manager->priv->grab);
+ 
+         gs_manager_destroy_windows (manager);
+@@ -600,6 +608,23 @@
+         }
+ }
+ 
++/* Hide the session's old picture until the lock windows are drawn */
++static void
++gs_manager_cover (GSManager *manager)
++{
++        if (manager->priv->cover != NULL && manager->priv->active) {
++                gs_cover_show (manager->priv->cover);
++        }
++}
++
++void
++gs_manager_uncover (GSManager *manager)
++{
++        if (manager->priv->cover != NULL) {
++                gs_cover_hide (manager->priv->cover);
++        }
++}
++
+ static gboolean
+ gs_manager_activate (GSManager *manager)
+ {
+@@ -626,6 +651,12 @@
+ 
+         show_windows (manager->priv->windows);
+ 
++        if (manager->priv->cover != NULL
++            && (!manager->priv->visible || !gs_cover_has_vt ()
++                || gs_cover_get_sleep (manager->priv->cover))) {
++                gs_manager_cover (manager);
++        }
++
+         if (manager->priv->visible && !manager->priv->blank && !manager->priv->closed) {
+                 gs_manager_timed_switch (manager);
+         }
+@@ -646,6 +677,8 @@
+                 return FALSE;
+         }
+ 
++        gs_manager_uncover (manager);
++
+         gs_grab_release (manager->priv->grab);
+ 
+         gs_manager_destroy_windows (manager);
+@@ -693,6 +726,10 @@
+ {
+         manager->priv->visible = visible;
+ 
++        if (!visible) {
++                gs_manager_cover (manager);
++        }
++
+         if (manager->priv->active && visible && !manager->priv->blank && !manager->priv->closed) {
+                 gs_manager_timed_switch (manager);
+         } else {
+@@ -700,6 +737,20 @@
+         }
+ }
+ 
++void
++gs_manager_set_sleep (GSManager *manager,
++                      gboolean   sleep)
++{
++        if (manager->priv->cover == NULL) {
++                return;
++        }
++
++        gs_cover_set_sleep (manager->priv->cover, sleep);
++        if (sleep) {
++                gs_manager_cover (manager);
++        }
++}
++
+ gboolean
+ gs_manager_get_session_visible (GSManager *manager)
+ {
+Index: light-locker/src/gs-manager.h
+===================================================================
+--- light-locker.orig/src/gs-manager.h
++++ light-locker/src/gs-manager.h
+@@ -63,6 +63,11 @@
+ 
+ gboolean    gs_manager_get_session_visible  (GSManager  *manager);
+ 
++void        gs_manager_set_sleep            (GSManager  *manager,
++                                             gboolean    sleep);
++
++void        gs_manager_uncover              (GSManager  *manager);
++
+ void        gs_manager_set_blank_screen     (GSManager  *manager,
+                                              gboolean    active);
+ 
+Index: light-locker/src/gs-monitor.c
+===================================================================
+--- light-locker.orig/src/gs-monitor.c
++++ light-locker/src/gs-monitor.c
+@@ -310,6 +310,11 @@
+         gboolean res;
+         gboolean ret;
+ 
++        if (!active) {
++                /* Before anything that can wait: a cover must not outlive the lock. */
++                gs_manager_uncover (monitor->priv->manager);
++        }
++
+         if (monitor->priv->lock_on_suspend && !active) {
+                 gs_listener_delay_suspend (monitor->priv->listener);
+         }
+@@ -332,6 +337,8 @@
+ listener_suspend_cb (GSListener *listener,
+                      GSMonitor  *monitor)
+ {
++        gs_manager_set_sleep (monitor->priv->manager, TRUE);
++
+         if (! monitor->priv->lock_on_suspend)
+                 return;
+         /* Show the lock screen until resume.
+@@ -345,6 +352,8 @@
+ listener_resume_cb (GSListener *listener,
+                     GSMonitor  *monitor)
+ {
++        gs_manager_set_sleep (monitor->priv->manager, FALSE);
++
+         if (! monitor->priv->lock_on_suspend)
+                 return;
+         if (gs_listener_is_lid_closed (monitor->priv->listener)) {
+Index: light-locker/src/test-cover.c
+===================================================================
+--- /dev/null
++++ light-locker/src/test-cover.c
+@@ -0,0 +1,455 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * When the lock is covered: GSManager with a stand-in for compiz
++ *
++ * Needs an X server without a compositing manager (Xvfb). The VT is the
++ * root property XFree86_has_VT, which the test sets.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <gtk/gtk.h>
++#include <gdk/gdkx.h>
++#include <X11/Xatom.h>
++#include <X11/Xutil.h>
++#include <X11/extensions/shape.h>
++#include <X11/extensions/Xcomposite.h>
++
++#include "gs-manager.h"
++
++/* n or n + 1 ticks: the timer's phase is not known */
++#define TICKS(n) ((n) * GS_COVER_TICK + GS_COVER_TICK / 2)
++
++typedef struct
++{
++        Display   *display;     /* the compositing manager's connection */
++        Window     root;
++        Window     owner;
++        Window     overlay;
++        GSManager *manager;
++} Fixture;
++
++static void
++set_vt (Fixture *f, long vt)
++{
++        XChangeProperty (f->display, f->root, XInternAtom (f->display, "XFree86_has_VT", False),
++                         XA_INTEGER, 32, PropModeReplace, (unsigned char *) &vt, 1);
++        XSync (f->display, False);
++}
++
++static void
++setup (Fixture *f, gconstpointer data)
++{
++        g_setenv ("XDG_CURRENT_DESKTOP", data != NULL ? data : "Unity:Unity7:ubuntu", TRUE);
++
++        f->display = XOpenDisplay (NULL);
++        f->root = DefaultRootWindow (f->display);
++        f->owner = XCreateSimpleWindow (f->display, f->root, 0, 0, 1, 1, 0, 0, 0);
++        XSetSelectionOwner (f->display, XInternAtom (f->display, "_NET_WM_CM_S0", False), f->owner, CurrentTime);
++        f->overlay = XCompositeGetOverlayWindow (f->display, f->root);
++        XShapeCombineRectangles (f->display, f->overlay, ShapeInput, 0, 0, NULL, 0, ShapeSet, Unsorted);
++        XSetWindowBackground (f->display, f->overlay, WhitePixel (f->display, 0));
++        XClearWindow (f->display, f->overlay);
++        XSelectInput (f->display, f->root, ExposureMask);
++        set_vt (f, 1);
++
++        f->manager = gs_manager_new ();
++}
++
++static void
++teardown (Fixture *f, gconstpointer data)
++{
++        g_clear_object (&f->manager);
++        XCloseDisplay (f->display);
++}
++
++static gboolean
++quit_cb (gpointer data)
++{
++        gtk_main_quit ();
++        return FALSE;
++}
++
++static void
++spin (guint ms)
++{
++        g_timeout_add (ms, quit_cb, NULL);
++        gtk_main ();
++}
++
++static Window
++cover (Fixture *f)
++{
++        Window       root, parent, res = None;
++        Window      *children = NULL;
++        unsigned int n = 0;
++
++        g_assert (XQueryTree (f->display, f->overlay, &root, &parent, &children, &n));
++        g_assert_cmpuint (n, <=, 1);
++        if (n == 1) {
++                res = children[0];
++        }
++        if (children != NULL) {
++                XFree (children);
++        }
++        return res;
++}
++
++/* The repaint requests since the last call */
++static int
++repaints (Fixture *f)
++{
++        XEvent event;
++        int    n = 0;
++
++        XSync (f->display, False);
++        while (XCheckTypedEvent (f->display, Expose, &event)) {
++                if (event.xexpose.send_event) {
++                        g_assert_cmpint (event.xexpose.width, ==, DisplayWidth (f->display, 0));
++                        g_assert_cmpint (event.xexpose.height, ==, DisplayHeight (f->display, 0));
++                        n++;
++                }
++        }
++        return n;
++}
++
++static void
++leave (Fixture *f)
++{
++        set_vt (f, 0);
++        gs_manager_set_session_visible (f->manager, FALSE);
++}
++
++static void
++come_back (Fixture *f)
++{
++        set_vt (f, 1);
++        gs_manager_set_session_visible (f->manager, TRUE);
++}
++
++/* Counts rounds, not time: each has a tick, however slow the machine is. */
++static gboolean
++goes_within (Fixture *f, guint rounds)
++{
++        guint i;
++
++        for (i = 0; i < rounds && cover (f) != None; i++) {
++                spin (GS_COVER_TICK);
++        }
++
++        return cover (f) == None;
++}
++
++/* Below the limit for a sleep */
++static gboolean
++goes (Fixture *f)
++{
++        return goes_within (f, 14);
++}
++
++static void
++test_visible_lock (Fixture *f, gconstpointer data)
++{
++        g_assert (gs_manager_set_active (f->manager, TRUE));
++        g_assert (cover (f) == None);
++        g_assert (gs_manager_set_active (f->manager, FALSE));
++        g_assert_cmpint (repaints (f), ==, 0);
++}
++
++static void
++test_not_locked (Fixture *f, gconstpointer data)
++{
++        leave (f);
++        g_assert (cover (f) == None);
++        gs_manager_set_sleep (f->manager, TRUE);
++        g_assert (cover (f) == None);
++}
++
++static void
++test_leave (Fixture *f, gconstpointer data)
++{
++        XWindowAttributes attrs;
++        XRectangle       *rects;
++        XImage           *image;
++        int               n, ordering;
++
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_assert (cover (f) != None);
++
++        XGetWindowAttributes (f->display, cover (f), &attrs);
++        g_assert_cmpint (attrs.width, >=, DisplayWidth (f->display, 0));
++        g_assert_cmpint (attrs.height, >=, DisplayHeight (f->display, 0));
++        g_assert (attrs.map_state == IsViewable);
++        rects = XShapeGetRectangles (f->display, cover (f), ShapeInput, &n, &ordering);
++        g_assert_cmpint (n, ==, 0);
++        g_assert (rects == NULL);
++        image = XGetImage (f->display, f->root, 790, 590, 1, 1, AllPlanes, ZPixmap);
++        g_assert_cmpuint (XGetPixel (image, 0, 0), ==, BlackPixel (f->display, 0));
++        XDestroyImage (image);
++
++        spin (TICKS (10));
++        g_assert (cover (f) != None);
++        g_assert_cmpint (repaints (f), ==, 0);
++
++        gs_manager_set_active (f->manager, FALSE);
++        g_assert (cover (f) == None);
++        g_assert_cmpint (repaints (f), ==, 1);
++        spin (TICKS (10));
++        g_assert_cmpint (repaints (f), ==, 0);
++}
++
++static void
++test_lock_while_away (Fixture *f, gconstpointer data)
++{
++        /* logind knows before the X server */
++        gs_manager_set_session_visible (f->manager, FALSE);
++        gs_manager_set_active (f->manager, TRUE);
++        g_assert (cover (f) != None);
++}
++
++static void
++test_lock_while_away_unnoticed (Fixture *f, gconstpointer data)
++{
++        set_vt (f, 0);
++        gs_manager_set_active (f->manager, TRUE);
++        g_assert (cover (f) != None);
++}
++
++static void
++test_come_back (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        come_back (f);
++        g_assert (cover (f) != None);
++        spin (TICKS (5));
++        g_assert (cover (f) != None);
++        g_assert (goes (f));
++        g_assert (gs_manager_get_active (f->manager));
++        g_assert_cmpint (repaints (f), ==, 1);
++
++        /* and once more */
++        leave (f);
++        g_assert (cover (f) != None);
++}
++
++static void
++test_leave_again (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        come_back (f);
++        spin (TICKS (7));
++        leave (f);
++        spin (TICKS (2));
++        come_back (f);
++        spin (TICKS (1));
++        g_assert (cover (f) != None);
++        g_assert (goes (f));
++}
++
++static void
++test_lost_visible_signal (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        set_vt (f, 1);
++        g_assert (goes (f));
++        leave (f);
++        g_assert (cover (f) != None);
++}
++
++static void
++test_sleep (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_sleep (f->manager, TRUE);
++        g_assert (cover (f) == None);
++        gs_manager_set_active (f->manager, TRUE);
++        g_assert (cover (f) != None);
++        spin (TICKS (10));
++        g_assert (cover (f) != None);
++        gs_manager_set_sleep (f->manager, FALSE);
++        g_assert (cover (f) != None);
++        spin (TICKS (5));
++        g_assert (cover (f) != None);
++        g_assert (goes (f));
++
++        gs_manager_set_active (f->manager, FALSE);
++        gs_manager_set_active (f->manager, TRUE);
++        g_assert (cover (f) == None);
++}
++
++static void
++test_sleep_while_locked (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        gs_manager_set_sleep (f->manager, TRUE);
++        g_assert (cover (f) != None);
++
++        /* a sleep announced while covered starts the count again */
++        gs_manager_set_sleep (f->manager, FALSE);
++        spin (TICKS (2));
++        gs_manager_set_sleep (f->manager, TRUE);
++        spin (TICKS (10));
++        g_assert (cover (f) != None);
++}
++
++static void
++test_lost_resume_signal (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        gs_manager_set_sleep (f->manager, TRUE);
++        spin (TICKS (17));
++        g_assert (cover (f) != None);
++        g_assert (goes_within (f, 60));
++
++        leave (f);
++        come_back (f);
++        g_assert (goes (f));
++}
++
++static void
++test_no_vt_property (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        XDeleteProperty (f->display, f->root, XInternAtom (f->display, "XFree86_has_VT", False));
++        XSync (f->display, False);
++        g_assert (goes (f));
++}
++
++static void
++test_uncover (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        gs_manager_uncover (f->manager);
++        g_assert (cover (f) == None);
++        g_assert_cmpint (repaints (f), ==, 1);
++        gs_manager_set_active (f->manager, FALSE);
++        g_assert_cmpint (repaints (f), ==, 0);
++}
++
++static void
++test_finalize (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_clear_object (&f->manager);
++        g_assert (cover (f) == None);
++        g_assert_cmpint (repaints (f), ==, 1);
++        spin (TICKS (10));
++}
++
++static void
++test_no_compositing_manager (Fixture *f, gconstpointer data)
++{
++        XDestroyWindow (f->display, f->owner);
++        XSync (f->display, False);
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_assert (cover (f) == None);
++}
++
++static void
++test_compositing_manager_goes (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        XDestroyWindow (f->display, f->owner);
++        XSync (f->display, False);
++        g_assert (goes (f));
++}
++
++/* Our reference must not keep the overlay window on the screen. */
++static void
++test_overlay_released (Fixture *f, gconstpointer data)
++{
++        XWindowAttributes attrs;
++        Window            old = f->overlay;
++
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        gs_manager_set_active (f->manager, FALSE);
++        XCompositeReleaseOverlayWindow (f->display, f->root);
++        XSync (f->display, False);
++        gdk_x11_display_error_trap_push (gdk_display_get_default ());
++        g_assert (! XGetWindowAttributes (GDK_DISPLAY_XDISPLAY (gdk_display_get_default ()), old, &attrs));
++        gdk_x11_display_error_trap_pop_ignored (gdk_display_get_default ());
++}
++
++static void
++test_overlay_with_input (Fixture *f, gconstpointer data)
++{
++        XShapeCombineMask (f->display, f->overlay, ShapeInput, 0, 0, None, ShapeSet);
++        XSync (f->display, False);
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        g_assert (cover (f) == None);
++        g_assert_cmpint (repaints (f), ==, 0);
++}
++
++static void
++test_other_desktop (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        gs_manager_set_sleep (f->manager, TRUE);
++        g_assert (cover (f) == None);
++        gs_manager_uncover (f->manager);
++        gs_manager_set_active (f->manager, FALSE);
++}
++
++static void
++test_failed_grab (Fixture *f, gconstpointer data)
++{
++        leave (f);
++        g_assert_cmpint (XGrabKeyboard (f->display, f->root, False, GrabModeAsync, GrabModeAsync, CurrentTime),
++                         ==, GrabSuccess);
++        g_assert (! gs_manager_set_active (f->manager, TRUE));
++        g_assert (cover (f) == None);
++}
++
++#define ADD(name, data, func) \
++        g_test_add ("/cover/" name, Fixture, data, setup, func, teardown)
++
++int
++main (int argc, char **argv)
++{
++        /* the cover is in device pixels */
++        g_setenv ("GDK_SCALE", "2", TRUE);
++        /* not gtk_test_init, which turns XInput 2 and with it GSGrab off */
++        g_test_init (&argc, &argv, NULL);
++        gtk_init (&argc, &argv);
++        /* GSGrab logs a critical about its cursor under Xvfb */
++        g_log_set_always_fatal (G_LOG_FATAL_MASK);
++
++        ADD ("visible-lock", NULL, test_visible_lock);
++        ADD ("not-locked", NULL, test_not_locked);
++        ADD ("leave", NULL, test_leave);
++        ADD ("lock-while-away", NULL, test_lock_while_away);
++        ADD ("lock-while-away-unnoticed", NULL, test_lock_while_away_unnoticed);
++        ADD ("come-back", NULL, test_come_back);
++        ADD ("leave-again", NULL, test_leave_again);
++        ADD ("lost-visible-signal", NULL, test_lost_visible_signal);
++        ADD ("sleep", NULL, test_sleep);
++        ADD ("sleep-while-locked", NULL, test_sleep_while_locked);
++        ADD ("lost-resume-signal", NULL, test_lost_resume_signal);
++        ADD ("no-vt-property", NULL, test_no_vt_property);
++        ADD ("uncover", NULL, test_uncover);
++        ADD ("finalize", NULL, test_finalize);
++        ADD ("no-compositing-manager", NULL, test_no_compositing_manager);
++        ADD ("compositing-manager-goes", NULL, test_compositing_manager_goes);
++        ADD ("overlay-released", NULL, test_overlay_released);
++        ADD ("overlay-with-input", NULL, test_overlay_with_input);
++        ADD ("other-desktop", "XFCE", test_other_desktop);
++        ADD ("failed-grab", NULL, test_failed_grab);
++
++        return g_test_run ();
++}
