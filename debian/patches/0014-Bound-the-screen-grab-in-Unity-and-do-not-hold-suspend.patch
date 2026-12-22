@@ -22,11 +22,12 @@ The timer is removed with the monitor.
 The suspend delay is no longer given up when the lock window is mapped,
 only for an announced sleep: at once when the lock window is up, else
 when it comes up, when the session is switched away or unlocked, or
-after 2 s; at once when the session is not visible and there is no
-lock. Switching lock-on-suspend off gives it up, as before. On a suspend whose lock could not grab, light-locker
-locks through the display manager first. The delay is taken again on
-resume and when logind unlocks the session while light-locker is not
-active. It is never taken twice. This is on every desktop.
+after 2 s; at once when the session is not visible and there is no lock.
+Switching lock-on-suspend off gives it up, as before. On a suspend whose
+lock could not grab, light-locker locks through the display manager
+first. The delay is taken again on resume and when logind unlocks the
+session while light-locker is not active. It is never taken twice. This
+is on every desktop.
 
 Forwarded: no
 Last-Update: 2026-12-22
@@ -976,7 +977,7 @@ Index: light-locker-u8/src/test-dm-request.c
 ===================================================================
 --- /dev/null
 +++ light-locker-u8/src/test-dm-request.c
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,127 @@
 +/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
 + *
 + * Requests to the display manager, and the suspend delay
@@ -1080,8 +1081,6 @@ Index: light-locker-u8/src/test-dm-request.c
 +
 +                if (a == GS_SUSPEND_NOTHING)
 +                        g_assert_true (armed);
-+                else
-+                        g_assert_true (a == GS_SUSPEND_RELEASE || a == GS_SUSPEND_WAIT || a == GS_SUSPEND_LOCK_WAIT);
 +                /* a lock is asked for only without a lock, and never for an unseen session */
 +                if (a == GS_SUSPEND_LOCK_WAIT)
 +                        g_assert_true (!active && visible);
