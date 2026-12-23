@@ -14,3 +14,5 @@
 0015-Cover-a-locked-session-that-is-not-visible.patch
 0016-Cover-a-full-screen-window-too.patch
 0014-Bound-the-screen-grab-in-Unity-and-do-not-hold-suspend.patch
+0017-Ask-logind-to-lock-when-the-keyboard-is-taken-in-Unity.patch
+0018-Count-the-cover-s-time-from-the-last-return.patch

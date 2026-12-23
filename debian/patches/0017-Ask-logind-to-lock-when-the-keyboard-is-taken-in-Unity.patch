@@ -1,0 +1,866 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Wed, 23 Dec 2026 17:14:21 +0000
+Subject: Ask logind to lock when another client holds the keyboard in Unity
+
+In a Unity session, Unity's log-out and shutdown dialog holds the
+keyboard while it is open. The bounded grab could not take it, so a lock
+went through the display manager, which switches to the greeter first.
+Unity closes the dialog when logind asks the session to lock while it is
+visible.
+
+When the first keyboard try of a grab in a Unity session finds the
+keyboard held by another client, light-locker now asks logind to lock
+its own session (Session.Lock, written out at once, no reply waited for)
+and keeps trying in the same 1 s. It asks only for the visible session,
+not while the lid is closed or with late locking, and at most once in
+5 s (time asleep counts).
+
+The Lock signal that comes back is handled after the grab, as before,
+but it no longer cancels a lock put off for a closed lid; it counts as
+our own for 2 s after the grab that asked. When that grab failed, the
+display manager lock is sent at once instead of after 1 s.
+
+Forwarded: no
+Last-Update: 2026-12-23
+Assisted-by: LLM claude-opus-5-5
+---
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -96,6 +96,8 @@ light_locker_SOURCES =	\
+ 	gs-grab-bounded.h	\
+ 	gs-dm-request.c		\
+ 	gs-dm-request.h		\
++	gs-own-lock.c		\
++	gs-own-lock.h		\
+ 	gs-content.c		\
+ 	gs-content.h		\
+ 	gs-cover-x11.c		\
+@@ -126,7 +128,7 @@ preview_LDADD =		\
+ 	$(SAVER_LIBS)			\
+ 	$(NULL)
+ 
+-check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request
++check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock
+ TESTS = $(check_PROGRAMS)
+ 
+ test_listener_inhibit_SOURCES =	\
+@@ -212,6 +214,16 @@ test_dm_request_LDADD =		\
+ 	$(LIGHT_LOCKER_LIBS)	\
+ 	$(NULL)
+ 
++test_own_lock_SOURCES =		\
++	test-own-lock.c		\
++	gs-own-lock.c		\
++	gs-own-lock.h		\
++	$(NULL)
++
++test_own_lock_LDADD =		\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(NULL)
++
+ EXTRA_DIST =				\
+ 	debug-screensaver.sh		\
+ 	gs-marshal.list			\
+--- a/src/gs-grab-bounded.c
++++ b/src/gs-grab-bounded.c
+@@ -12,6 +12,28 @@
+ 
+ #include "gs-grab-bounded.h"
+ 
++typedef struct {
++        GSGrabTryFunc keyboard;
++        GSGrabTryFunc mouse;
++        gpointer      data;
++} Plain;
++
++static GSGrabTryResult
++plain_keyboard (gpointer data)
++{
++        Plain *plain = data;
++
++        return plain->keyboard (plain->data) ? GS_GRAB_TRY_HELD : GS_GRAB_TRY_FAILED;
++}
++
++static gboolean
++plain_mouse (gpointer data)
++{
++        Plain *plain = data;
++
++        return plain->mouse (plain->data);
++}
++
+ /* Tries the keyboard, then the pointer, every step_us until both are held
+  * or budget_us has passed.  The pointer is tried at least once after the
+  * keyboard is held, even past the budget. */
+@@ -26,15 +48,42 @@ gs_grab_bounded (GSGrabTryFunc   try_key
+                  gboolean       *keyboard,
+                  gboolean       *mouse)
+ {
+-        gint64 deadline = now () + budget_us;
++        Plain plain = { try_keyboard, try_mouse, data };
++
++        gs_grab_bounded_full (plain_keyboard, plain_mouse, NULL, &plain,
++                              budget_us, step_us, now, nap, keyboard, mouse);
++}
++
++/* As gs_grab_bounded; keyboard_busy, if not NULL, is called once, right
++ * after the first keyboard try and before any nap, if another client
++ * holds the keyboard. */
++void
++gs_grab_bounded_full (GSGrabStatusFunc try_keyboard,
++                      GSGrabTryFunc    try_mouse,
++                      GSGrabBusyFunc   keyboard_busy,
++                      gpointer         data,
++                      gint64           budget_us,
++                      gulong           step_us,
++                      GSGrabClockFunc  now,
++                      GSGrabNapFunc    nap,
++                      gboolean        *keyboard,
++                      gboolean        *mouse)
++{
++        gint64          deadline = now () + budget_us;
++        GSGrabTryResult result;
+ 
+         *keyboard = FALSE;
+         *mouse = FALSE;
+ 
+-        while (! (*keyboard = try_keyboard (data))) {
++        result = try_keyboard (data);
++        if (result == GS_GRAB_TRY_BUSY && keyboard_busy != NULL)
++                keyboard_busy (data);
++
++        while (! (*keyboard = (result == GS_GRAB_TRY_HELD))) {
+                 if (now () + (gint64) step_us > deadline)
+                         return;
+                 nap (step_us);
++                result = try_keyboard (data);
+         }
+ 
+         while (! (*mouse = try_mouse (data))) {
+--- a/src/gs-grab-bounded.h
++++ b/src/gs-grab-bounded.h
+@@ -19,6 +19,26 @@ typedef gboolean (* GSGrabTryFunc)   (gp
+ typedef gint64   (* GSGrabClockFunc) (void);
+ typedef void     (* GSGrabNapFunc)   (gulong microseconds);
+ 
++typedef enum {
++        GS_GRAB_TRY_HELD,
++        GS_GRAB_TRY_BUSY,       /* another client holds the grab */
++        GS_GRAB_TRY_FAILED
++} GSGrabTryResult;
++
++typedef GSGrabTryResult (* GSGrabStatusFunc) (gpointer data);
++typedef void            (* GSGrabBusyFunc)   (gpointer data);
++
++void gs_grab_bounded_full (GSGrabStatusFunc try_keyboard,
++                           GSGrabTryFunc    try_mouse,
++                           GSGrabBusyFunc   keyboard_busy,
++                           gpointer         data,
++                           gint64           budget_us,
++                           gulong           step_us,
++                           GSGrabClockFunc  now,
++                           GSGrabNapFunc    nap,
++                           gboolean        *keyboard,
++                           gboolean        *mouse);
++
+ void gs_grab_bounded (GSGrabTryFunc   try_keyboard,
+                       GSGrabTryFunc   try_mouse,
+                       gpointer        data,
+--- a/src/gs-grab-x11.c
++++ b/src/gs-grab-x11.c
+@@ -66,6 +66,9 @@ struct GSGrabPrivate
+         GtkWidget *invisible;
+ 
+         guint      bounded : 1;
++
++        GSGrabKeyboardBusyFunc keyboard_busy;
++        gpointer               keyboard_busy_data;
+ };
+ 
+ typedef struct
+@@ -568,13 +571,37 @@ request_shell_exit_overview (GSGrab *gra
+         g_object_unref (message);
+ }
+ 
+-static gboolean
++static GSGrabTryResult
+ bounded_try_keyboard (gpointer data)
+ {
+         BoundedTry *t = data;
+ 
+         t->kstatus = gs_grab_get_keyboard (t->grab, t->window, t->screen);
+-        return t->kstatus == GDK_GRAB_SUCCESS;
++        if (t->kstatus == GDK_GRAB_SUCCESS)
++                return GS_GRAB_TRY_HELD;
++        if (t->kstatus == GDK_GRAB_ALREADY_GRABBED)
++                return GS_GRAB_TRY_BUSY;
++        return GS_GRAB_TRY_FAILED;
++}
++
++static void
++bounded_keyboard_busy (gpointer data)
++{
++        BoundedTry *t = data;
++
++        if (t->grab->priv->keyboard_busy != NULL)
++                t->grab->priv->keyboard_busy (t->grab->priv->keyboard_busy_data);
++}
++
++/* Called during a bounded grab, at most once per grab, when another client
++ * holds the keyboard at the first try. */
++void
++gs_grab_set_keyboard_busy_func (GSGrab                 *grab,
++                                GSGrabKeyboardBusyFunc  func,
++                                gpointer                data)
++{
++        grab->priv->keyboard_busy = func;
++        grab->priv->keyboard_busy_data = data;
+ }
+ 
+ static gboolean
+@@ -605,9 +632,10 @@ gs_grab_grab_window (GSGrab    *grab,
+                 BoundedTry t = { grab, window, screen, hide_cursor, -1, -1 };
+                 gboolean   k, m;
+ 
+-                gs_grab_bounded (bounded_try_keyboard, bounded_try_mouse, &t,
+-                                 BOUNDED_GRAB_BUDGET_US, BOUNDED_GRAB_STEP_US,
+-                                 g_get_monotonic_time, g_usleep, &k, &m);
++                gs_grab_bounded_full (bounded_try_keyboard, bounded_try_mouse,
++                                      bounded_keyboard_busy, &t,
++                                      BOUNDED_GRAB_BUDGET_US, BOUNDED_GRAB_STEP_US,
++                                      g_get_monotonic_time, g_usleep, &k, &m);
+                 kstatus = t.kstatus;
+                 mstatus = t.mstatus;
+                 gs_debug ("Bounded grab: keyboard %s, pointer %s",
+--- a/src/gs-grab.h
++++ b/src/gs-grab.h
+@@ -49,6 +49,8 @@ typedef struct
+ 
+ } GSGrabClass;
+ 
++typedef void (* GSGrabKeyboardBusyFunc) (gpointer data);
++
+ GType     gs_grab_get_type         (void);
+ 
+ GSGrab  * gs_grab_new              (void);
+@@ -71,6 +73,10 @@ void      gs_grab_move_to_window   (GSGr
+                                     GdkScreen *screen,
+                                     gboolean   hide_cursor);
+ 
++void      gs_grab_set_keyboard_busy_func (GSGrab                 *grab,
++                                          GSGrabKeyboardBusyFunc  func,
++                                          gpointer                data);
++
+ void      gs_grab_mouse_reset      (GSGrab    *grab);
+ void      gs_grab_keyboard_reset   (GSGrab    *grab);
+ 
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -218,6 +218,52 @@ gs_listener_send_lock_session (GSListene
+         }
+ }
+ 
++/* Asks logind to lock this session, so that a client holding the keyboard
++ * for its own reason (Unity's log-out dialog) lets it go.  Sent and written
++ * out at once, no reply waited for: this is called in the middle of a grab
++ * on the main thread.  Returns whether it was sent. */
++gboolean
++gs_listener_ask_logind_lock (GSListener *listener)
++{
++#ifdef WITH_SYSTEMD
++        DBusMessage *message;
++        dbus_bool_t  sent;
++
++        if (! listener->priv->have_systemd)
++                return FALSE;
++
++        if (sd_session_is_active (listener->priv->sd_session_id) == 0) {
++                gs_debug ("Not asking logind to lock an inactive session");
++                return FALSE;
++        }
++
++        if (listener->priv->system_connection == NULL || listener->priv->session_id == NULL)
++                return FALSE;
++
++        message = dbus_message_new_method_call (SYSTEMD_LOGIND_SERVICE,
++                                                listener->priv->session_id,
++                                                SYSTEMD_LOGIND_SESSION_INTERFACE,
++                                                "Lock");
++        if (message == NULL)
++                return FALSE;
++
++        dbus_message_set_no_reply (message, TRUE);
++        sent = dbus_connection_send (listener->priv->system_connection, message, NULL);
++        dbus_message_unref (message);
++
++        if (sent == FALSE) {
++                gs_debug ("Couldn't send the dbus message");
++                return FALSE;
++        }
++
++        dbus_connection_flush (listener->priv->system_connection);
++        gs_debug ("Asked logind to lock the session");
++        return TRUE;
++#else
++        return FALSE;
++#endif
++}
++
+ GQuark
+ gs_listener_error_quark (void)
+ {
+--- a/src/gs-listener-dbus.h
++++ b/src/gs-listener-dbus.h
+@@ -83,6 +83,7 @@ gboolean    gs_listener_set_active
+                                                  gboolean    active);
+ void        gs_listener_send_switch_greeter     (GSListener *listener);
+ void        gs_listener_send_lock_session       (GSListener *listener);
++gboolean    gs_listener_ask_logind_lock         (GSListener *listener);
+ gboolean    gs_listener_is_lid_closed           (GSListener *listener);
+ 
+ void        gs_listener_delay_suspend           (GSListener *listener);
+--- a/src/gs-manager.c
++++ b/src/gs-manager.c
+@@ -770,6 +770,14 @@ gs_manager_get_session_visible (GSManage
+ }
+ 
+ void
++gs_manager_set_keyboard_busy_func (GSManager  *manager,
++                                   void      (*func) (gpointer data),
++                                   gpointer    data)
++{
++        gs_grab_set_keyboard_busy_func (manager->priv->grab, func, data);
++}
++
++void
+ gs_manager_set_blank_screen (GSManager *manager,
+                              gboolean   blank)
+ {
+--- a/src/gs-manager.h
++++ b/src/gs-manager.h
+@@ -63,6 +63,10 @@ void        gs_manager_set_session_visib
+ 
+ gboolean    gs_manager_get_session_visible  (GSManager  *manager);
+ 
++void        gs_manager_set_keyboard_busy_func (GSManager  *manager,
++                                               void      (*func) (gpointer data),
++                                               gpointer    data);
++
+ void        gs_manager_set_sleep            (GSManager  *manager,
+                                              gboolean    sleep);
+ 
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -40,10 +40,12 @@
+ #include "gs-debug.h"
+ #include "gs-lock-after.h"
+ #include "gs-dm-request.h"
++#include "gs-own-lock.h"
+ 
+ static void     gs_monitor_class_init (GSMonitorClass *klass);
+ static void     gs_monitor_init       (GSMonitor      *monitor);
+ static void     gs_monitor_finalize   (GObject        *object);
++static gboolean asked_and_failed      (GSMonitor      *monitor);
+ 
+ /* Wait for the greeter before a suspend locked without the grab. */
+ #define SUSPEND_WAIT_MS 2000
+@@ -64,6 +66,10 @@ struct GSMonitorPrivate
+         guint            lock_on_lid : 1;
+         guint            sleep_announced : 1;
+         guint            mapped : 1;
++        guint            round_asked : 1;       /* the last grab asked logind to lock */
++
++        gint64           last_ask;
++        gint64           echo_until;
+ 
+         guint            suspend_wait_id;
+ 
+@@ -90,6 +96,7 @@ gs_monitor_lock_screen (GSMonitor *monit
+         gboolean active;
+ 
+         active = gs_manager_get_active (monitor->priv->manager);
++        monitor->priv->round_asked = FALSE;
+ 
+         if (! active) {
+                 res = gs_listener_set_active (monitor->priv->listener, TRUE);
+@@ -221,7 +228,7 @@ manager_lock_cb (GSManager *manager,
+                 /* Add a 1s delay for VT switching.
+                  * This seems to preserved content exposure.
+                  */
+-                dm_request (monitor, GS_DM_REQUEST_LOCK, FALSE);
++                dm_request (monitor, GS_DM_REQUEST_LOCK, asked_and_failed (monitor));
+         } else {
+                 gs_manager_show_content (monitor->priv->manager);
+         }
+@@ -334,13 +341,42 @@ connect_conf_signals (GSMonitor *monitor
+                           G_CALLBACK (conf_idle_hint_cb), monitor);
+ }
+ 
++/* Another client held the keyboard at the first try of a grab. */
++static void
++keyboard_busy_cb (gpointer data)
++{
++        GSMonitor *monitor = data;
++        gint64     now = gs_own_lock_now ();
++
++        if (! gs_own_lock_may_ask (gs_manager_get_session_visible (monitor->priv->manager),
++                                   gs_listener_is_lid_closed (monitor->priv->listener),
++                                   monitor->priv->late_locking,
++                                   monitor->priv->last_ask, now))
++                return;
++
++        if (gs_listener_ask_logind_lock (monitor->priv->listener)) {
++                monitor->priv->last_ask = now;
++                monitor->priv->round_asked = TRUE;
++        }
++}
++
++/* A grab that asked logind failed: lock through the display manager at once. */
++static gboolean
++asked_and_failed (GSMonitor *monitor)
++{
++        return monitor->priv->round_asked && ! gs_manager_get_active (monitor->priv->manager);
++}
++
+ static void
+ listener_locked_cb (GSListener *listener,
+                     GSMonitor  *monitor)
+ {
++        gboolean own = gs_own_lock_take_echo (&monitor->priv->echo_until, gs_own_lock_now ());
++
+         gs_manager_show_content (monitor->priv->manager);
+         gs_monitor_lock_screen (monitor);
+-        monitor->priv->perform_lock = FALSE;
++        if (! own)
++                monitor->priv->perform_lock = FALSE;
+ }
+ 
+ static void
+@@ -355,7 +391,7 @@ listener_lock_cb (GSListener *listener,
+                 /* Add a 1s delay for VT switching.
+                  * This seems to preserved content exposure.
+                  */
+-                dm_request (monitor, GS_DM_REQUEST_LOCK, FALSE);
++                dm_request (monitor, GS_DM_REQUEST_LOCK, asked_and_failed (monitor));
+         } else {
+                 gs_manager_show_content (monitor->priv->manager);
+         }
+@@ -398,7 +434,14 @@ listener_active_changed_cb (GSListener *
+                 gs_listener_delay_suspend (monitor->priv->listener);
+         }
+ 
++        if (active)
++                monitor->priv->round_asked = FALSE;
++
+         res = gs_manager_set_active (monitor->priv->manager, active);
++        if (active)
++                gs_own_lock_round_ended (&monitor->priv->echo_until,
++                                         monitor->priv->round_asked,
++                                         gs_own_lock_now ());
+         if (! res) {
+                 gs_debug ("Unable to set manager active: %d", active);
+                 ret = FALSE;
+@@ -675,6 +718,10 @@ gs_monitor_init (GSMonitor *monitor)
+ 
+         monitor->priv->manager = gs_manager_new ();
+         connect_manager_signals (monitor);
++
++        monitor->priv->last_ask = GS_OWN_LOCK_NEVER;
++        monitor->priv->echo_until = GS_OWN_LOCK_NEVER;
++        gs_manager_set_keyboard_busy_func (monitor->priv->manager, keyboard_busy_cb, monitor);
+ }
+ 
+ static void
+@@ -695,6 +742,7 @@ gs_monitor_finalize (GObject *object)
+         disconnect_conf_signals (monitor);
+         disconnect_listener_signals (monitor);
+         disconnect_manager_signals (monitor);
++        gs_manager_set_keyboard_busy_func (monitor->priv->manager, NULL, NULL);
+ 
+         g_object_unref (monitor->priv->conf);
+         g_object_unref (monitor->priv->listener);
+--- /dev/null
++++ b/src/gs-own-lock.c
+@@ -0,0 +1,65 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Asking logind to lock the session while another client holds the keyboard
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <time.h>
++
++#include "gs-own-lock.h"
++
++/* Microseconds on CLOCK_BOOTTIME: the time asleep counts. */
++gint64
++gs_own_lock_now (void)
++{
++        struct timespec ts;
++
++        if (clock_gettime (CLOCK_BOOTTIME, &ts) != 0)
++                return g_get_monotonic_time ();
++
++        return (gint64) ts.tv_sec * G_USEC_PER_SEC + ts.tv_nsec / 1000;
++}
++
++/* Only for the visible session, not where the lock is put off (lid closed,
++ * late locking), and at most once in GS_OWN_LOCK_INTERVAL_US: the Lock
++ * signal of an ask starts another grab, which must not ask again. */
++gboolean
++gs_own_lock_may_ask (gboolean visible,
++                     gboolean lid_closed,
++                     gboolean late_locking,
++                     gint64   last_ask,
++                     gint64   now)
++{
++        if (!visible || lid_closed || late_locking)
++                return FALSE;
++
++        return last_ask == GS_OWN_LOCK_NEVER || now - last_ask >= GS_OWN_LOCK_INTERVAL_US;
++}
++
++/* The Lock signal of an ask is handled only after the grab that asked has
++ * ended; expect it from then on. */
++void
++gs_own_lock_round_ended (gint64   *echo_until,
++                         gboolean  asked,
++                         gint64    now)
++{
++        if (asked)
++                *echo_until = now + GS_OWN_LOCK_ECHO_US;
++}
++
++/* Whether a Lock signal is taken as the one of our ask: once, in time. */
++gboolean
++gs_own_lock_take_echo (gint64 *echo_until,
++                       gint64  now)
++{
++        gboolean own = *echo_until != GS_OWN_LOCK_NEVER && now <= *echo_until;
++
++        *echo_until = GS_OWN_LOCK_NEVER;
++        return own;
++}
+--- /dev/null
++++ b/src/gs-own-lock.h
+@@ -0,0 +1,39 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Asking logind to lock the session while another client holds the keyboard
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef __GS_OWN_LOCK_H
++#define __GS_OWN_LOCK_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++#define GS_OWN_LOCK_NEVER       G_MININT64
++#define GS_OWN_LOCK_INTERVAL_US (5 * G_USEC_PER_SEC)
++#define GS_OWN_LOCK_ECHO_US     (2 * G_USEC_PER_SEC)
++
++gint64   gs_own_lock_now         (void);
++
++gboolean gs_own_lock_may_ask     (gboolean  visible,
++                                  gboolean  lid_closed,
++                                  gboolean  late_locking,
++                                  gint64    last_ask,
++                                  gint64    now);
++
++void     gs_own_lock_round_ended (gint64   *echo_until,
++                                  gboolean  asked,
++                                  gint64    now);
++
++gboolean gs_own_lock_take_echo   (gint64   *echo_until,
++                                  gint64    now);
++
++G_END_DECLS
++
++#endif /* __GS_OWN_LOCK_H */
+--- a/src/test-grab-bounded.c
++++ b/src/test-grab-bounded.c
+@@ -124,11 +124,144 @@ test_pointer_held_too_long (void)
+         g_assert_cmpint (clock_us - 5000000, <=, BUDGET);
+ }
+ 
++/* gs_grab_bounded_full: the keyboard try reports why it failed. */
++static GSGrabTryResult first_result;    /* of the first keyboard try */
++static GSGrabTryResult later_result;    /* of later tries until it is free */
++static guint           busy_calls;
++static guint           busy_at_try;     /* keyboard tries made at the call */
++static gint64          busy_at_us;
++
++static GSGrabTryResult
++status_keyboard (gpointer data)
++{
++        GSGrabTryResult result;
++
++        if (clock_us >= keyboard_free_at)
++                result = GS_GRAB_TRY_HELD;
++        else
++                result = keyboard_tries == 0 ? first_result : later_result;
++        keyboard_tries++;
++        return result;
++}
++
++static void
++fake_busy (gpointer data)
++{
++        busy_calls++;
++        busy_at_try = keyboard_tries;
++        busy_at_us = clock_us;
++}
++
++static void
++run_full (gint64 keyboard_at, GSGrabTryResult first, GSGrabTryResult later,
++          gboolean *keyboard, gboolean *mouse)
++{
++        clock_us = 5000000;
++        keyboard_free_at = clock_us + keyboard_at;
++        mouse_free_at = clock_us;
++        keyboard_tries = mouse_tries = busy_calls = busy_at_try = 0;
++        busy_at_us = -1;
++        first_result = first;
++        later_result = later;
++        gs_grab_bounded_full (status_keyboard, fake_mouse, fake_busy, NULL, BUDGET, STEP,
++                              fake_now, fake_nap, keyboard, mouse);
++}
++
++static void
++test_full_free_not_busy (void)
++{
++        gboolean k, m;
++
++        run_full (0, GS_GRAB_TRY_BUSY, GS_GRAB_TRY_BUSY, &k, &m);
++        g_assert_true (k && m);
++        g_assert_cmpuint (busy_calls, ==, 0);
++}
++
++static void
++test_full_busy_first_try (void)
++{
++        gboolean k, m;
++
++        /* taken throughout: told once, after the first try, before any nap;
++         * the whole budget is still used */
++        run_full (3000000, GS_GRAB_TRY_BUSY, GS_GRAB_TRY_BUSY, &k, &m);
++        g_assert_false (k);
++        g_assert_cmpuint (busy_calls, ==, 1);
++        g_assert_cmpuint (busy_at_try, ==, 1);
++        g_assert_cmpint (busy_at_us, ==, 5000000);
++        g_assert_cmpuint (keyboard_tries, ==, 11);
++}
++
++static void
++test_full_busy_then_free (void)
++{
++        gboolean k, m;
++
++        /* the holder lets go after the call: the grab goes on and gets both */
++        run_full (300000, GS_GRAB_TRY_BUSY, GS_GRAB_TRY_BUSY, &k, &m);
++        g_assert_true (k && m);
++        g_assert_cmpuint (busy_calls, ==, 1);
++        g_assert_cmpuint (keyboard_tries, ==, 4);
++        g_assert_cmpuint (mouse_tries, ==, 1);
++}
++
++static void
++test_full_other_failure (void)
++{
++        gboolean k, m;
++
++        /* another failure first, busy only later: not told */
++        run_full (3000000, GS_GRAB_TRY_FAILED, GS_GRAB_TRY_BUSY, &k, &m);
++        g_assert_false (k);
++        g_assert_cmpuint (busy_calls, ==, 0);
++}
++
++static void
++test_full_pointer_busy (void)
++{
++        gboolean k, m;
++
++        /* only the keyboard counts */
++        clock_us = 5000000;
++        keyboard_free_at = clock_us;
++        mouse_free_at = clock_us + 3000000;
++        keyboard_tries = mouse_tries = busy_calls = 0;
++        first_result = later_result = GS_GRAB_TRY_BUSY;
++        gs_grab_bounded_full (status_keyboard, fake_mouse, fake_busy, NULL, BUDGET, STEP,
++                              fake_now, fake_nap, &k, &m);
++        g_assert_true (k);
++        g_assert_false (m);
++        g_assert_cmpuint (busy_calls, ==, 0);
++}
++
++static void
++test_full_no_callback (void)
++{
++        gboolean k, m;
++
++        clock_us = 5000000;
++        keyboard_free_at = clock_us + 3000000;
++        mouse_free_at = clock_us;
++        keyboard_tries = mouse_tries = 0;
++        first_result = later_result = GS_GRAB_TRY_BUSY;
++        gs_grab_bounded_full (status_keyboard, fake_mouse, NULL, NULL, BUDGET, STEP,
++                              fake_now, fake_nap, &k, &m);
++        g_assert_false (k);
++        g_assert_cmpuint (keyboard_tries, ==, 11);
++}
++
+ int
+ main (int argc, char **argv)
+ {
+         g_test_init (&argc, &argv, NULL);
+ 
++        g_test_add_func ("/grab-bounded/full/free-not-busy", test_full_free_not_busy);
++        g_test_add_func ("/grab-bounded/full/busy-first-try", test_full_busy_first_try);
++        g_test_add_func ("/grab-bounded/full/busy-then-free", test_full_busy_then_free);
++        g_test_add_func ("/grab-bounded/full/other-failure", test_full_other_failure);
++        g_test_add_func ("/grab-bounded/full/pointer-busy", test_full_pointer_busy);
++        g_test_add_func ("/grab-bounded/full/no-callback", test_full_no_callback);
++
+         g_test_add_func ("/grab-bounded/both-free", test_both_free);
+         g_test_add_func ("/grab-bounded/keyboard-held-briefly", test_keyboard_held_briefly);
+         g_test_add_func ("/grab-bounded/keyboard-held-too-long", test_keyboard_held_too_long);
+--- /dev/null
++++ b/src/test-own-lock.c
+@@ -0,0 +1,125 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Asking logind to lock the session while another client holds the keyboard
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <time.h>
++#include <glib.h>
++
++#include "gs-own-lock.h"
++
++#define S G_USEC_PER_SEC
++
++static void
++test_may_ask_gate (void)
++{
++        g_assert_true (gs_own_lock_may_ask (TRUE, FALSE, FALSE, GS_OWN_LOCK_NEVER, 100 * S));
++        g_assert_false (gs_own_lock_may_ask (FALSE, FALSE, FALSE, GS_OWN_LOCK_NEVER, 100 * S));
++        g_assert_false (gs_own_lock_may_ask (TRUE, TRUE, FALSE, GS_OWN_LOCK_NEVER, 100 * S));
++        g_assert_false (gs_own_lock_may_ask (TRUE, FALSE, TRUE, GS_OWN_LOCK_NEVER, 100 * S));
++}
++
++static void
++test_may_ask_never_asked_early (void)
++{
++        /* started within 5 s of boot: the first ask is allowed */
++        g_assert_true (gs_own_lock_may_ask (TRUE, FALSE, FALSE, GS_OWN_LOCK_NEVER, 0));
++        g_assert_true (gs_own_lock_may_ask (TRUE, FALSE, FALSE, GS_OWN_LOCK_NEVER, 3 * S));
++}
++
++static void
++test_may_ask_interval (void)
++{
++        gint64 last = 100 * S;
++
++        g_assert_false (gs_own_lock_may_ask (TRUE, FALSE, FALSE, last, last));
++        g_assert_false (gs_own_lock_may_ask (TRUE, FALSE, FALSE, last, last + 1 * S));
++        g_assert_false (gs_own_lock_may_ask (TRUE, FALSE, FALSE, last, last + GS_OWN_LOCK_INTERVAL_US - 1000));
++        g_assert_true (gs_own_lock_may_ask (TRUE, FALSE, FALSE, last, last + GS_OWN_LOCK_INTERVAL_US));
++        g_assert_true (gs_own_lock_may_ask (TRUE, FALSE, FALSE, last, last + 60 * S));
++}
++
++static void
++test_echo_only_when_asked (void)
++{
++        gint64 until = GS_OWN_LOCK_NEVER;
++
++        gs_own_lock_round_ended (&until, FALSE, 100 * S);
++        g_assert_false (gs_own_lock_take_echo (&until, 100 * S + 1000));
++
++        gs_own_lock_round_ended (&until, TRUE, 100 * S);
++        g_assert_true (gs_own_lock_take_echo (&until, 100 * S + 1000));
++}
++
++static void
++test_echo_once (void)
++{
++        gint64 until = GS_OWN_LOCK_NEVER;
++
++        gs_own_lock_round_ended (&until, TRUE, 100 * S);
++        g_assert_true (gs_own_lock_take_echo (&until, 100 * S + 1000));
++        g_assert_false (gs_own_lock_take_echo (&until, 100 * S + 2000));
++}
++
++static void
++test_echo_expires (void)
++{
++        gint64 until = GS_OWN_LOCK_NEVER;
++
++        gs_own_lock_round_ended (&until, TRUE, 100 * S);
++        g_assert_true (gs_own_lock_take_echo (&until, 100 * S + GS_OWN_LOCK_ECHO_US));
++
++        gs_own_lock_round_ended (&until, TRUE, 100 * S);
++        g_assert_false (gs_own_lock_take_echo (&until, 100 * S + GS_OWN_LOCK_ECHO_US + 1));
++        /* and it is gone afterwards */
++        g_assert_false (gs_own_lock_take_echo (&until, 100 * S + 1000));
++}
++
++static void
++test_echo_later_round_keeps (void)
++{
++        gint64 until = GS_OWN_LOCK_NEVER;
++
++        /* a later round that did not ask leaves the expected echo alone */
++        gs_own_lock_round_ended (&until, TRUE, 100 * S);
++        gs_own_lock_round_ended (&until, FALSE, 100 * S + 500000);
++        g_assert_true (gs_own_lock_take_echo (&until, 100 * S + 1000000));
++}
++
++static void
++test_now_boottime (void)
++{
++        struct timespec ts;
++        gint64          boot, own;
++
++        /* read from CLOCK_BOOTTIME; equal to the monotonic clock until a first suspend */
++        g_assert_cmpint (clock_gettime (CLOCK_BOOTTIME, &ts), ==, 0);
++        boot = (gint64) ts.tv_sec * G_USEC_PER_SEC + ts.tv_nsec / 1000;
++        own = gs_own_lock_now ();
++        g_assert_cmpint (own, >=, boot);
++        g_assert_cmpint (own - boot, <, S);
++}
++
++int
++main (int argc, char **argv)
++{
++        g_test_init (&argc, &argv, NULL);
++
++        g_test_add_func ("/own-lock/may-ask/gate", test_may_ask_gate);
++        g_test_add_func ("/own-lock/may-ask/never-asked-early", test_may_ask_never_asked_early);
++        g_test_add_func ("/own-lock/may-ask/interval", test_may_ask_interval);
++        g_test_add_func ("/own-lock/echo/only-when-asked", test_echo_only_when_asked);
++        g_test_add_func ("/own-lock/echo/once", test_echo_once);
++        g_test_add_func ("/own-lock/echo/expires", test_echo_expires);
++        g_test_add_func ("/own-lock/echo/later-round-keeps", test_echo_later_round_keeps);
++        g_test_add_func ("/own-lock/now/boottime", test_now_boottime);
++
++        return g_test_run ();
++}

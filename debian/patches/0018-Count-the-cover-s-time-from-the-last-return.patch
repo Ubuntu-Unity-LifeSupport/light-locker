@@ -1,0 +1,67 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Wed, 23 Dec 2026 17:00:59 +0000
+Subject: Count the cover's time from the last return
+
+The cover goes about 4 s after the session has come back. When the session
+left and came back between two ticks, the count went on from the earlier
+return, and the cover went early. Start the count again whenever the cover is
+asked for.
+
+Forwarded: no
+Last-Update: 2026-12-23
+---
+Index: light-locker/src/gs-cover-x11.c
+===================================================================
+--- light-locker.orig/src/gs-cover-x11.c
++++ light-locker/src/gs-cover-x11.c
+@@ -241,7 +241,13 @@
+         Display             *display = cover_display ();
+         XSetWindowAttributes attrs = { 0 };
+ 
+-        if (cover->window != None || ! has_compositing_manager ()) {
++        if (cover->window != None) {
++                /* Left and back between two ticks: count from here */
++                cover->ticks = 0;
++                return;
++        }
++
++        if (! has_compositing_manager ()) {
+                 return;
+         }
+ 
+Index: light-locker/src/test-cover.c
+===================================================================
+--- light-locker.orig/src/test-cover.c
++++ light-locker/src/test-cover.c
+@@ -255,6 +255,23 @@
+ }
+ 
+ static void
++test_leave_briefly (Fixture *f, gconstpointer data)
++{
++        gs_manager_set_active (f->manager, TRUE);
++        leave (f);
++        come_back (f);
++        spin (TICKS (6));
++        g_assert (cover (f) != None);
++
++        /* no tick sees the session away */
++        leave (f);
++        come_back (f);
++        spin (TICKS (5));
++        g_assert (cover (f) != None);
++        g_assert (goes (f));
++}
++
++static void
+ test_lost_visible_signal (Fixture *f, gconstpointer data)
+ {
+         gs_manager_set_active (f->manager, TRUE);
+@@ -538,6 +555,7 @@
+         ADD ("lock-while-away-unnoticed", NULL, test_lock_while_away_unnoticed);
+         ADD ("come-back", NULL, test_come_back);
+         ADD ("leave-again", NULL, test_leave_again);
++        ADD ("leave-briefly", NULL, test_leave_briefly);
+         ADD ("lost-visible-signal", NULL, test_lost_visible_signal);
+         ADD ("sleep", NULL, test_sleep);
+         ADD ("sleep-while-locked", NULL, test_sleep_while_locked);
