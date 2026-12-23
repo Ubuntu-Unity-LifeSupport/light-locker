@@ -5,7 +5,7 @@ Subject: Make good a lock that failed while the session was not visible
 When a lock request came while another VT was in front and the grab
 failed (another client held the keyboard), nothing was sent to the
 display manager because the session was not visible, and nothing
-remembered the request: back on its VT the session was open. The same
+remembered the request: the lock was lost. The same
 happened to a display manager lock whose 1 s timer fired after the VT
 was left, and to one that was refused because the session was no longer
 active.
