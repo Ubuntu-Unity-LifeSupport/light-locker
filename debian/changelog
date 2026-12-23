@@ -15,11 +15,15 @@ light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
     keyboard in time, the lock goes through the display manager at once.
   * d/p/0018: the cover's time is counted from the last return of the
     session.
+  * d/p/0019: a lock that could not be taken while another VT was in front
+    (another client held the keyboard) is made good when the session
+    comes back: light-locker locks then, through the display manager at
+    once if it still cannot. Before, the session stayed open.
   * d/control: depend on lightdm (>= 1.32.0-6ubuntu4+unity4~).
   * The running display manager is not restarted by the upgrade: reboot
     after installing.
 
- -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Wed, 23 Dec 2026 17:15:01 +0000
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Wed, 23 Dec 2026 19:10:16 +0000
 
 light-locker (1.8.0-3ubuntu4+unity7) resolute; urgency=medium
 

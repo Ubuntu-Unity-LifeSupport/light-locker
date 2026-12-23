@@ -1,0 +1,406 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Wed, 23 Dec 2026 19:10:00 +0000
+Subject: Make good a lock that failed while the session was not visible
+
+When a lock request came while another VT was in front and the grab
+failed (another client held the keyboard), nothing was sent to the
+display manager because the session was not visible, and nothing
+remembered the request: back on its VT the session was open. The same
+happened to a display manager lock whose 1 s timer fired after the VT
+was left, and to one that was refused because the session was no longer
+active.
+
+Such a lock is now owed. When the session becomes visible again
+light-locker locks as for a new request and, if the grab fails again,
+locks through the display manager at once. The lock stays owed until it
+is up, the session is unlocked, or a display manager lock has really
+been sent, so leaving the VT again during the grab does not lose it.
+
+In a Unity session logind's own Lock signal is left out: the session's
+lock fallback knows that request and locks when the session comes back.
+
+Forwarded: no
+Last-Update: 2026-12-23
+Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
+---
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -177,7 +177,7 @@ gs_listener_send_switch_greeter (GSListe
+         }
+ }
+ 
+-void
++gboolean
+ gs_listener_send_lock_session (GSListener *listener)
+ {
+         dbus_bool_t sent;
+@@ -191,13 +191,13 @@ gs_listener_send_lock_session (GSListene
+          */
+         if (sd_session_is_active (listener->priv->sd_session_id) == 0) {
+                 gs_debug ("Refusing to lock session");
+-                return;
++                return FALSE;
+         };
+ #endif
+ 
+         if (listener->priv->system_connection == NULL) {
+                 gs_debug ("No connection to the system bus");
+-                return;
++                return FALSE;
+         }
+ 
+         message = dbus_message_new_method_call (DM_SERVICE,
+@@ -206,7 +206,7 @@ gs_listener_send_lock_session (GSListene
+                                                 "Lock");
+         if (message == NULL) {
+                 gs_debug ("Couldn't allocate the dbus message");
+-                return;
++                return FALSE;
+         }
+ 
+         sent = dbus_connection_send (listener->priv->system_connection, message, NULL);
+@@ -214,8 +214,10 @@ gs_listener_send_lock_session (GSListene
+ 
+         if (sent == FALSE) {
+                 gs_debug ("Couldn't send the dbus message");
+-                return;
++                return FALSE;
+         }
++
++        return TRUE;
+ }
+ 
+ /* Asks logind to lock this session, so that a client holding the keyboard
+--- a/src/gs-listener-dbus.h
++++ b/src/gs-listener-dbus.h
+@@ -82,7 +82,7 @@ void        gs_listener_set_blanked
+ gboolean    gs_listener_set_active              (GSListener *listener,
+                                                  gboolean    active);
+ void        gs_listener_send_switch_greeter     (GSListener *listener);
+-void        gs_listener_send_lock_session       (GSListener *listener);
++gboolean    gs_listener_send_lock_session       (GSListener *listener);
+ gboolean    gs_listener_ask_logind_lock         (GSListener *listener);
+ gboolean    gs_listener_is_lid_closed           (GSListener *listener);
+ 
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -67,6 +67,7 @@ struct GSMonitorPrivate
+         guint            sleep_announced : 1;
+         guint            mapped : 1;
+         guint            round_asked : 1;       /* the last grab asked logind to lock */
++        guint            lock_owed : 1;         /* a lock failed while the session was not visible */
+ 
+         gint64           last_ask;
+         gint64           echo_until;
+@@ -90,7 +91,21 @@ gs_monitor_class_init (GSMonitorClass *k
+ }
+ 
+ static void
+-gs_monitor_lock_screen (GSMonitor *monitor)
++lock_owed_event (GSMonitor   *monitor,
++                 GSOwedEvent  event,
++                 gboolean     left_to_fallback)
++{
++        monitor->priv->lock_owed = gs_own_lock_owed_next (monitor->priv->lock_owed, event,
++                                                          gs_manager_get_active (monitor->priv->manager),
++                                                          gs_manager_get_session_visible (monitor->priv->manager),
++                                                          left_to_fallback);
++}
++
++/* from_logind: for logind's Lock signal.  In a Unity session the session's
++ * lock fallback knows that request and locks when the session comes back. */
++static void
++gs_monitor_lock_screen (GSMonitor *monitor,
++                        gboolean   from_logind)
+ {
+         gboolean res;
+         gboolean active;
+@@ -105,6 +120,8 @@ gs_monitor_lock_screen (GSMonitor *monit
+                 }
+         }
+ 
++        lock_owed_event (monitor, GS_OWED_LOCK_TRIED,
++                         from_logind && gs_desktop_is_unity (g_getenv ("XDG_CURRENT_DESKTOP")));
+ }
+ 
+ static void
+@@ -125,11 +142,16 @@ dm_request_fire (GSMonitor *monitor)
+         if (! gs_manager_get_session_visible (monitor->priv->manager)) {
+                 /* Show the content in case the session gets visible again. */
+                 gs_manager_show_content (monitor->priv->manager);
++                if (request == GS_DM_REQUEST_LOCK)
++                        lock_owed_event (monitor, GS_OWED_DM_LOCK_NOT_SENT, FALSE);
+                 return;
+         }
+ 
+         if (request == GS_DM_REQUEST_LOCK)
+-                gs_listener_send_lock_session (monitor->priv->listener);
++                lock_owed_event (monitor,
++                                 gs_listener_send_lock_session (monitor->priv->listener) ?
++                                 GS_OWED_DM_LOCK_SENT : GS_OWED_DM_LOCK_NOT_SENT,
++                                 FALSE);
+         else
+                 gs_listener_send_switch_greeter (monitor->priv->listener);
+ }
+@@ -201,6 +223,7 @@ manager_activated_cb (GSManager *manager
+                       GSMonitor *monitor)
+ {
+         monitor->priv->mapped = TRUE;
++        lock_owed_event (monitor, GS_OWED_ACTIVATED, FALSE);
+ 
+         /* The delay is kept while locked, until a sleep is announced. */
+         if (! monitor->priv->sleep_announced)
+@@ -221,7 +244,7 @@ static void
+ manager_lock_cb (GSManager *manager,
+                  GSMonitor *monitor)
+ {
+-        gs_monitor_lock_screen (monitor);
++        gs_monitor_lock_screen (monitor, FALSE);
+         if (monitor->priv->late_locking) {
+                 monitor->priv->perform_lock = TRUE;
+         } else if (gs_manager_get_session_visible (monitor->priv->manager)) {
+@@ -374,7 +397,7 @@ listener_locked_cb (GSListener *listener
+         gboolean own = gs_own_lock_take_echo (&monitor->priv->echo_until, gs_own_lock_now ());
+ 
+         gs_manager_show_content (monitor->priv->manager);
+-        gs_monitor_lock_screen (monitor);
++        gs_monitor_lock_screen (monitor, TRUE);
+         if (! own)
+                 monitor->priv->perform_lock = FALSE;
+ }
+@@ -383,7 +406,7 @@ static void
+ listener_lock_cb (GSListener *listener,
+                   GSMonitor  *monitor)
+ {
+-        gs_monitor_lock_screen (monitor);
++        gs_monitor_lock_screen (monitor, FALSE);
+         if (gs_listener_is_lid_closed (listener)) {
+                 /* Don't switch VT while the lid is closed. */
+                 monitor->priv->perform_lock = TRUE;
+@@ -406,6 +429,19 @@ listener_session_switched_cb (GSListener
+         gs_manager_set_session_visible (monitor->priv->manager, active);
+         if (!active)
+                 suspend_wait_end (monitor, TRUE);
++
++        /* A lock that failed while the session was not visible: lock now,
++         * through the display manager at once if the grab fails again. */
++        if (active && monitor->priv->lock_owed) {
++                gs_monitor_lock_screen (monitor, FALSE);
++                if (gs_listener_is_lid_closed (listener)) {
++                        /* Don't switch VT while the lid is closed. */
++                        monitor->priv->perform_lock = TRUE;
++                } else {
++                        dm_request (monitor, GS_DM_REQUEST_LOCK,
++                                    ! gs_manager_get_active (monitor->priv->manager));
++                }
++        }
+ }
+ 
+ static void
+@@ -415,6 +451,7 @@ listener_unlocked_inactive_cb (GSListene
+         if (monitor->priv->lock_on_suspend)
+                 gs_listener_delay_suspend (monitor->priv->listener);
+         suspend_wait_end (monitor, TRUE);
++        lock_owed_event (monitor, GS_OWED_UNLOCKED, FALSE);
+ }
+ 
+ static gboolean
+@@ -449,10 +486,13 @@ listener_active_changed_cb (GSListener *
+         }
+ 
+         ret = TRUE;
++        if (active)
++                lock_owed_event (monitor, GS_OWED_ACTIVATED, FALSE);
+ 
+  done:
+         if (!active) {
+                 monitor->priv->mapped = FALSE;
++                lock_owed_event (monitor, GS_OWED_UNLOCKED, FALSE);
+                 suspend_wait_end (monitor, TRUE);
+         }
+ 
+@@ -472,7 +512,7 @@ listener_suspend_cb (GSListener *listene
+          * We lock the screen here even when the displaymanager didn't send the signal.
+          * This means that need tell the displaymanager to lock the session before it can unlock.
+          */
+-        gs_monitor_lock_screen (monitor);
++        gs_monitor_lock_screen (monitor, FALSE);
+ 
+         switch (gs_suspend_decide (gs_manager_get_active (monitor->priv->manager),
+                                    monitor->priv->mapped,
+@@ -595,7 +635,7 @@ listener_lid_closed_cb (GSListener *list
+                  * We lock the screen here even when the displaymanager didn't send the signal.
+                  * This means that need tell the displaymanager to lock the session before it can unlock.
+                  */
+-                gs_monitor_lock_screen (monitor);
++                gs_monitor_lock_screen (monitor, FALSE);
+         }
+         else
+         {
+--- a/src/gs-own-lock.c
++++ b/src/gs-own-lock.c
+@@ -63,3 +63,31 @@ gs_own_lock_take_echo (gint64 *echo_unti
+         *echo_until = GS_OWN_LOCK_NEVER;
+         return own;
+ }
++
++/* Whether a lock is owed after an event.  It becomes owed when a request
++ * ended without the lock while the session was not visible (nobody else
++ * will lock it then, unless the request is one the session's lock fallback
++ * knows), or when our display manager lock was not sent.  Only a lock that
++ * is up, an unlock, or a display manager lock really sent ends it. */
++gboolean
++gs_own_lock_owed_next (gboolean    owed,
++                       GSOwedEvent event,
++                       gboolean    active,
++                       gboolean    visible,
++                       gboolean    left_to_fallback)
++{
++        switch (event) {
++        case GS_OWED_LOCK_TRIED:
++                if (active)
++                        return FALSE;
++                return owed || (!visible && !left_to_fallback);
++        case GS_OWED_DM_LOCK_NOT_SENT:
++                return owed || !active;
++        case GS_OWED_DM_LOCK_SENT:
++        case GS_OWED_ACTIVATED:
++        case GS_OWED_UNLOCKED:
++                return FALSE;
++        }
++
++        return owed;
++}
+--- a/src/gs-own-lock.h
++++ b/src/gs-own-lock.h
+@@ -34,6 +34,21 @@ void     gs_own_lock_round_ended (gint64
+ gboolean gs_own_lock_take_echo   (gint64   *echo_until,
+                                   gint64    now);
+ 
++/* A lock that failed while the session was not visible is owed. */
++typedef enum {
++        GS_OWED_LOCK_TRIED,        /* a lock request has been handled */
++        GS_OWED_DM_LOCK_NOT_SENT,  /* dropped while not visible, or refused */
++        GS_OWED_DM_LOCK_SENT,
++        GS_OWED_ACTIVATED,
++        GS_OWED_UNLOCKED
++} GSOwedEvent;
++
++gboolean gs_own_lock_owed_next   (gboolean    owed,
++                                  GSOwedEvent event,
++                                  gboolean    active,
++                                  gboolean    visible,
++                                  gboolean    left_to_fallback);
++
+ G_END_DECLS
+ 
+ #endif /* __GS_OWN_LOCK_H */
+--- a/src/test-own-lock.c
++++ b/src/test-own-lock.c
+@@ -107,11 +107,106 @@ test_now_boottime (void)
+         g_assert_cmpint (own - boot, <, S);
+ }
+ 
++/* gs_own_lock_owed_next (owed, event, active, visible, left_to_fallback) */
++#define NEXT gs_own_lock_owed_next
++
++static void
++test_owed_lock_tried (void)
++{
++        /* failed while not visible: owed */
++        g_assert_true (NEXT (FALSE, GS_OWED_LOCK_TRIED, FALSE, FALSE, FALSE));
++        /* failed while visible: the display manager is asked, nothing owed */
++        g_assert_false (NEXT (FALSE, GS_OWED_LOCK_TRIED, FALSE, TRUE, FALSE));
++        /* the lock is up: nothing owed, visible or not */
++        g_assert_false (NEXT (FALSE, GS_OWED_LOCK_TRIED, TRUE, FALSE, FALSE));
++        g_assert_false (NEXT (FALSE, GS_OWED_LOCK_TRIED, TRUE, TRUE, FALSE));
++        /* a request the session's lock fallback knows is left to it */
++        g_assert_false (NEXT (FALSE, GS_OWED_LOCK_TRIED, FALSE, FALSE, TRUE));
++        g_assert_false (NEXT (FALSE, GS_OWED_LOCK_TRIED, FALSE, TRUE, TRUE));
++}
++
++static void
++test_owed_stays_until_an_outcome (void)
++{
++        /* owed, the session is back and the lock fails again: still owed,
++         * also when the request is one left to the fallback */
++        g_assert_true (NEXT (TRUE, GS_OWED_LOCK_TRIED, FALSE, TRUE, FALSE));
++        g_assert_true (NEXT (TRUE, GS_OWED_LOCK_TRIED, FALSE, TRUE, TRUE));
++        g_assert_true (NEXT (TRUE, GS_OWED_LOCK_TRIED, FALSE, FALSE, TRUE));
++        /* a second failed request keeps the one bit */
++        g_assert_true (NEXT (TRUE, GS_OWED_LOCK_TRIED, FALSE, FALSE, FALSE));
++        /* our display manager lock dropped or refused: still owed */
++        g_assert_true (NEXT (TRUE, GS_OWED_DM_LOCK_NOT_SENT, FALSE, TRUE, FALSE));
++        g_assert_true (NEXT (TRUE, GS_OWED_DM_LOCK_NOT_SENT, FALSE, FALSE, FALSE));
++}
++
++static void
++test_owed_ends (void)
++{
++        gboolean visible;
++
++        for (visible = FALSE; visible <= TRUE; visible++) {
++                g_assert_false (NEXT (TRUE, GS_OWED_LOCK_TRIED, TRUE, visible, FALSE));
++                g_assert_false (NEXT (TRUE, GS_OWED_ACTIVATED, TRUE, visible, FALSE));
++                g_assert_false (NEXT (TRUE, GS_OWED_UNLOCKED, FALSE, visible, FALSE));
++                g_assert_false (NEXT (TRUE, GS_OWED_DM_LOCK_SENT, FALSE, visible, FALSE));
++        }
++}
++
++static void
++test_owed_dm_lock_not_sent (void)
++{
++        /* dropped while not visible or refused, and no lock up: owed */
++        g_assert_true (NEXT (FALSE, GS_OWED_DM_LOCK_NOT_SENT, FALSE, FALSE, FALSE));
++        g_assert_true (NEXT (FALSE, GS_OWED_DM_LOCK_NOT_SENT, FALSE, TRUE, FALSE));
++        /* the lock window is up: the session is locked without it */
++        g_assert_false (NEXT (FALSE, GS_OWED_DM_LOCK_NOT_SENT, TRUE, FALSE, FALSE));
++        g_assert_false (NEXT (FALSE, GS_OWED_DM_LOCK_NOT_SENT, TRUE, TRUE, FALSE));
++}
++
++static void
++test_owed_nothing_from_nothing (void)
++{
++        g_assert_false (NEXT (FALSE, GS_OWED_ACTIVATED, TRUE, TRUE, FALSE));
++        g_assert_false (NEXT (FALSE, GS_OWED_UNLOCKED, FALSE, TRUE, FALSE));
++        g_assert_false (NEXT (FALSE, GS_OWED_DM_LOCK_SENT, FALSE, TRUE, FALSE));
++}
++
++static void
++test_owed_sequences (void)
++{
++        gboolean owed = FALSE;
++
++        /* lock from another VT fails; back: fails again, the display manager
++         * lock is refused because the VT was left during the grab; back
++         * again: sent */
++        owed = NEXT (owed, GS_OWED_LOCK_TRIED, FALSE, FALSE, FALSE);
++        g_assert_true (owed);
++        owed = NEXT (owed, GS_OWED_LOCK_TRIED, FALSE, TRUE, FALSE);
++        owed = NEXT (owed, GS_OWED_DM_LOCK_NOT_SENT, FALSE, TRUE, FALSE);
++        g_assert_true (owed);
++        owed = NEXT (owed, GS_OWED_LOCK_TRIED, FALSE, TRUE, FALSE);
++        owed = NEXT (owed, GS_OWED_DM_LOCK_SENT, FALSE, TRUE, FALSE);
++        g_assert_false (owed);
++
++        /* owed, then the greeter unlocks before the session comes back */
++        owed = NEXT (FALSE, GS_OWED_LOCK_TRIED, FALSE, FALSE, FALSE);
++        owed = NEXT (owed, GS_OWED_UNLOCKED, FALSE, FALSE, FALSE);
++        g_assert_false (owed);
++}
++
+ int
+ main (int argc, char **argv)
+ {
+         g_test_init (&argc, &argv, NULL);
+ 
++        g_test_add_func ("/own-lock/owed/lock-tried", test_owed_lock_tried);
++        g_test_add_func ("/own-lock/owed/stays-until-an-outcome", test_owed_stays_until_an_outcome);
++        g_test_add_func ("/own-lock/owed/ends", test_owed_ends);
++        g_test_add_func ("/own-lock/owed/dm-lock-not-sent", test_owed_dm_lock_not_sent);
++        g_test_add_func ("/own-lock/owed/nothing-from-nothing", test_owed_nothing_from_nothing);
++        g_test_add_func ("/own-lock/owed/sequences", test_owed_sequences);
++
+         g_test_add_func ("/own-lock/may-ask/gate", test_may_ask_gate);
+         g_test_add_func ("/own-lock/may-ask/never-asked-early", test_may_ask_never_asked_early);
+         g_test_add_func ("/own-lock/may-ask/interval", test_may_ask_interval);
