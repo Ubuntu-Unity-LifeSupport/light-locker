@@ -9,10 +9,10 @@ light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
   * d/p/0017: in a Unity session, when the screen is locked while another
     client holds the keyboard, light-locker asks logind to lock the
     session, so that Unity closes its log-out or shutdown dialog and the
-    screen locks in the session. With the dialog open, a lock (also an idle
-    lock or a lock before a suspend) now closes the dialog and cancels its
-    request, the same as its close button. When that does not free the
-    keyboard in time, the lock goes through the display manager at once.
+    screen locks in the session. With the dialog open, a lock request and a
+    lock before a suspend close the dialog and cancel its request, the same
+    as its close button. When that does not free the keyboard in time, the
+    lock goes through the display manager at once.
   * d/p/0018: the cover's time is counted from the last return of the
     session.
   * d/p/0019: a lock that could not be taken while another VT was in front
@@ -23,7 +23,7 @@ light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
   * The running display manager is not restarted by the upgrade: reboot
     after installing.
 
- -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Wed, 23 Dec 2026 19:11:32 +0000
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Thu, 24 Dec 2026 06:16:17 +0000
 
 light-locker (1.8.0-3ubuntu4+unity7) resolute; urgency=medium
 

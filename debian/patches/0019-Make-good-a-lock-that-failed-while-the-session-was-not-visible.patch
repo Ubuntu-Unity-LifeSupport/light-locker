@@ -177,7 +177,7 @@ Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
          if (gs_listener_is_lid_closed (listener)) {
                  /* Don't switch VT while the lid is closed. */
                  monitor->priv->perform_lock = TRUE;
-@@ -406,6 +429,19 @@ listener_session_switched_cb (GSListener
+@@ -406,6 +429,21 @@ listener_session_switched_cb (GSListener
          gs_manager_set_session_visible (monitor->priv->manager, active);
          if (!active)
                  suspend_wait_end (monitor, TRUE);
@@ -190,6 +190,8 @@ Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
 +                        /* Don't switch VT while the lid is closed. */
 +                        monitor->priv->perform_lock = TRUE;
 +                } else {
++                        /* In place of a lock put off until the unblank. */
++                        monitor->priv->perform_lock = FALSE;
 +                        dm_request (monitor, GS_DM_REQUEST_LOCK,
 +                                    ! gs_manager_get_active (monitor->priv->manager));
 +                }
@@ -197,7 +199,7 @@ Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
  }
  
  static void
-@@ -415,6 +451,7 @@ listener_unlocked_inactive_cb (GSListene
+@@ -415,6 +453,7 @@ listener_unlocked_inactive_cb (GSListene
          if (monitor->priv->lock_on_suspend)
                  gs_listener_delay_suspend (monitor->priv->listener);
          suspend_wait_end (monitor, TRUE);
@@ -205,7 +207,7 @@ Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
  }
  
  static gboolean
-@@ -449,10 +486,13 @@ listener_active_changed_cb (GSListener *
+@@ -449,10 +488,13 @@ listener_active_changed_cb (GSListener *
          }
  
          ret = TRUE;
@@ -219,7 +221,7 @@ Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
                  suspend_wait_end (monitor, TRUE);
          }
  
-@@ -472,7 +512,7 @@ listener_suspend_cb (GSListener *listene
+@@ -472,7 +514,7 @@ listener_suspend_cb (GSListener *listene
           * We lock the screen here even when the displaymanager didn't send the signal.
           * This means that need tell the displaymanager to lock the session before it can unlock.
           */
@@ -228,7 +230,7 @@ Assisted-by: LLM claude-opus-5-5, claude-fable-5-2
  
          switch (gs_suspend_decide (gs_manager_get_active (monitor->priv->manager),
                                     monitor->priv->mapped,
-@@ -595,7 +635,7 @@ listener_lid_closed_cb (GSListener *list
+@@ -595,7 +637,7 @@ listener_lid_closed_cb (GSListener *list
                   * We lock the screen here even when the displaymanager didn't send the signal.
                   * This means that need tell the displaymanager to lock the session before it can unlock.
                   */
