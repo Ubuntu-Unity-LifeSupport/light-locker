@@ -5,8 +5,7 @@ Subject: Take the idle lock while the session is not visible
 In a Unity session the shell turns the session manager's idle status
 into "blank and lock". While the session is not on the active VT the
 shell does not get to it: the session manager reports idle on time, but
-the lock came only after the session was shown again, and when a key
-arrived first, only after another full idle time.
+the lock came only after the session was shown again.
 
 light-locker is not held then. In a Unity session it now follows
 org.gnome.SessionManager.Presence and, when the session becomes idle
@@ -81,9 +80,9 @@ Assisted-by: LLM claude-fable-5-2
 + *
 + * In a Unity session the shell turns the session manager's "idle" into
 + * "blank and lock".  While the session is not on the active VT the shell
-+ * does not get to it, so the idle lock came only after the return, or after
-+ * another full idle time when a key arrived first.  The screen locker is
-+ * not held then: it takes that lock itself, by the session's own settings.
++ * does not get to it, so the idle lock came only after the session was
++ * shown again.  The screen locker is not held then: it takes that lock
++ * itself, by the session's own settings.
 + */
 +
 +#include "config.h"
