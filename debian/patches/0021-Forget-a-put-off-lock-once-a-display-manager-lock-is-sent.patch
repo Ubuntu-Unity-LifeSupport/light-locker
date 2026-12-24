@@ -1,0 +1,97 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Thu, 24 Dec 2026 07:47:11 +0000
+Subject: Forget a put-off lock once a display manager lock is sent
+
+With late locking, or with the lid closed, a lock is put off until the
+unblank or until the lid opens (perform_lock). When a display manager
+lock went out in between by another path (a suspend whose lock could not
+grab, a lock made good at the return of the session), the put-off one
+was still sent afterwards: one lock too many, after the unlock. A
+display manager lock that is really sent now is the put-off lock; one
+that is dropped or refused leaves it put off.
+
+Forwarded: no
+Last-Update: 2026-12-24
+Assisted-by: LLM claude-fable-5-2
+---
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -147,13 +147,16 @@ dm_request_fire (GSMonitor *monitor)
+                 return;
+         }
+ 
+-        if (request == GS_DM_REQUEST_LOCK)
++        if (request == GS_DM_REQUEST_LOCK) {
++                gboolean sent = gs_listener_send_lock_session (monitor->priv->listener);
++
+                 lock_owed_event (monitor,
+-                                 gs_listener_send_lock_session (monitor->priv->listener) ?
+-                                 GS_OWED_DM_LOCK_SENT : GS_OWED_DM_LOCK_NOT_SENT,
++                                 sent ? GS_OWED_DM_LOCK_SENT : GS_OWED_DM_LOCK_NOT_SENT,
+                                  FALSE);
+-        else
++                monitor->priv->perform_lock = gs_own_lock_put_off_next (monitor->priv->perform_lock, sent);
++        } else {
+                 gs_listener_send_switch_greeter (monitor->priv->listener);
++        }
+ }
+ 
+ static gboolean
+--- a/src/gs-own-lock.c
++++ b/src/gs-own-lock.c
+@@ -91,3 +91,14 @@ gs_own_lock_owed_next (gboolean    owed,
+ 
+         return owed;
+ }
++
++/* Whether a lock is still put off after a display manager lock request was
++ * handled.  One that was really sent is the lock that was put off: a second
++ * one at the unblank would lock the session again after its unlock.  One
++ * that was dropped or refused leaves it put off. */
++gboolean
++gs_own_lock_put_off_next (gboolean put_off,
++                          gboolean dm_lock_sent)
++{
++        return put_off && !dm_lock_sent;
++}
+--- a/src/gs-own-lock.h
++++ b/src/gs-own-lock.h
+@@ -49,6 +49,10 @@ gboolean gs_own_lock_owed_next   (gboole
+                                   gboolean    visible,
+                                   gboolean    left_to_fallback);
+ 
++/* A lock put off until the unblank or the lid opens (perform_lock). */
++gboolean gs_own_lock_put_off_next (gboolean put_off,
++                                   gboolean dm_lock_sent);
++
+ G_END_DECLS
+ 
+ #endif /* __GS_OWN_LOCK_H */
+--- a/src/test-own-lock.c
++++ b/src/test-own-lock.c
+@@ -195,11 +195,25 @@ test_owed_sequences (void)
+         g_assert_false (owed);
+ }
+ 
++static void
++test_put_off (void)
++{
++        /* a display manager lock really sent is the lock that was put off */
++        g_assert_false (gs_own_lock_put_off_next (TRUE, TRUE));
++        /* dropped or refused: still put off */
++        g_assert_true (gs_own_lock_put_off_next (TRUE, FALSE));
++        /* nothing put off stays so */
++        g_assert_false (gs_own_lock_put_off_next (FALSE, TRUE));
++        g_assert_false (gs_own_lock_put_off_next (FALSE, FALSE));
++}
++
+ int
+ main (int argc, char **argv)
+ {
+         g_test_init (&argc, &argv, NULL);
+ 
++        g_test_add_func ("/own-lock/put-off", test_put_off);
++
+         g_test_add_func ("/own-lock/owed/lock-tried", test_owed_lock_tried);
+         g_test_add_func ("/own-lock/owed/stays-until-an-outcome", test_owed_stays_until_an_outcome);
+         g_test_add_func ("/own-lock/owed/ends", test_owed_ends);

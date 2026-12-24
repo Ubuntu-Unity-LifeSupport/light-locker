@@ -17,3 +17,5 @@
 0017-Ask-logind-to-lock-when-the-keyboard-is-taken-in-Unity.patch
 0018-Count-the-cover-s-time-from-the-last-return.patch
 0019-Make-good-a-lock-that-failed-while-the-session-was-not-visible.patch
+0021-Forget-a-put-off-lock-once-a-display-manager-lock-is-sent.patch
+0020-Take-the-idle-lock-while-the-session-is-not-visible.patch

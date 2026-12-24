@@ -1,3 +1,23 @@
+light-locker (1.8.0-3ubuntu4+unity9) resolute; urgency=medium
+
+  * d/p/0020: in a Unity session the idle lock is also taken while the
+    session is not on the active VT. The session manager reports idle on
+    time there, but Unity acted on it only after the session was shown
+    again. light-locker now follows the session manager's presence status
+    and locks by the session's own settings (org.gnome.desktop.screensaver
+    lock-enabled and lock-delay), for the users Unity locks. Idle
+    inhibitors keep working: they are the session manager's.
+    A session left for longer than the idle time is therefore locked when
+    one comes back from a text console, also after work there: the
+    graphical session got no input meanwhile.
+    Other desktops are unchanged.
+  * d/p/0021: with late locking, a lock put off until the unblank is not
+    sent a second time when a display manager lock has gone out in
+    between.
+  * d/p/0019: header completed; no change of code.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Thu, 24 Dec 2026 07:47:43 +0000
+
 light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
 
   * d/p/0014: in a Unity session the screen grab is tried for at most 1 s.

@@ -19,6 +19,10 @@ been sent, so leaving the VT again during the grab does not lose it.
 In a Unity session logind's own Lock signal is left out: the session's
 lock fallback knows that request and locks when the session comes back.
 
+A lock made good this way takes the place of one that was put off until
+the unblank (late locking): the made-good step clears perform_lock when
+it sends the display manager lock itself.
+
 Forwarded: no
 Last-Update: 2026-12-23
 Assisted-by: LLM claude-opus-5-5, claude-fable-5-2

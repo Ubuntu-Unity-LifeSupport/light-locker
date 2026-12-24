@@ -1,0 +1,988 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Thu, 24 Dec 2026 07:47:11 +0000
+Subject: Take the idle lock while the session is not visible
+
+In a Unity session the shell turns the session manager's idle status
+into "blank and lock". While the session is not on the active VT the
+shell does not get to it: the session manager reports idle on time, but
+the lock came only after the session was shown again, and when a key
+arrived first, only after another full idle time.
+
+light-locker is not held then. In a Unity session it now follows
+org.gnome.SessionManager.Presence and, when the session becomes idle
+while it is not visible (or leaves its VT while idle), locks after
+org.gnome.desktop.screensaver lock-delay, if lock-enabled is set. It
+does not lock the users Unity does not lock (disable-lock-screen,
+guest- users, the nopasswdlogin group), not while a lock asked through
+logind is still open (the session's lock fallback has that one), and
+not a session that was unlocked while not visible until it has been
+shown again. A return during the delay gives the lock up; the shell
+takes over as before. An unknown status (no session manager yet, or
+gone) is not idle. Idle inhibitors are the session manager's: while one
+is held the status does not turn idle.
+
+Since X gets no input while a text VT is in front, a session left for
+longer than the idle time is locked when one comes back to it, also
+after work on the text VT.
+
+This guards against the shell's stall; it does not repair it. On its own
+VT the session's idle lock is the shell's, unchanged. Other desktops are
+unchanged: nothing is watched or read there.
+
+Forwarded: no
+Last-Update: 2026-12-24
+Assisted-by: LLM claude-fable-5-2
+---
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -98,6 +98,10 @@ light_locker_SOURCES =	\
+ 	gs-dm-request.h		\
+ 	gs-own-lock.c		\
+ 	gs-own-lock.h		\
++	gs-idle-lock.c		\
++	gs-idle-lock.h		\
++	gs-idle-watch.c		\
++	gs-idle-watch.h		\
+ 	gs-content.c		\
+ 	gs-content.h		\
+ 	gs-cover-x11.c		\
+@@ -128,7 +132,7 @@ preview_LDADD =		\
+ 	$(SAVER_LIBS)			\
+ 	$(NULL)
+ 
+-check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock
++check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock test-idle-lock
+ TESTS = $(check_PROGRAMS)
+ 
+ test_listener_inhibit_SOURCES =	\
+@@ -224,6 +228,16 @@ test_own_lock_LDADD =		\
+ 	$(LIGHT_LOCKER_LIBS)	\
+ 	$(NULL)
+ 
++test_idle_lock_SOURCES =	\
++	test-idle-lock.c	\
++	gs-idle-lock.c		\
++	gs-idle-lock.h		\
++	$(NULL)
++
++test_idle_lock_LDADD =		\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(NULL)
++
+ EXTRA_DIST =				\
+ 	debug-screensaver.sh		\
+ 	gs-marshal.list			\
+--- /dev/null
++++ b/src/gs-idle-lock.c
+@@ -0,0 +1,91 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * The idle lock of a Unity session while the session is not visible.
++ *
++ * In a Unity session the shell turns the session manager's "idle" into
++ * "blank and lock".  While the session is not on the active VT the shell
++ * does not get to it, so the idle lock came only after the return, or after
++ * another full idle time when a key arrived first.  The screen locker is
++ * not held then: it takes that lock itself, by the session's own settings.
++ */
++
++#include "config.h"
++
++#include "gs-idle-lock.h"
++
++/* An unknown status (no session manager, or not asked yet) is not idle. */
++gboolean
++gs_idle_lock_presence_idle (gboolean known,
++                            guint    status)
++{
++        return known && status == GS_PRESENCE_STATUS_IDLE;
++}
++
++/* The users Unity does not lock (GnomeManager::CanLock). */
++gboolean
++gs_idle_lock_can_lock (const char *user_name,
++                       gboolean    in_nopasswdlogin,
++                       gboolean    disable_lock_screen)
++{
++        if (disable_lock_screen || in_nopasswdlogin)
++                return FALSE;
++
++        if (user_name == NULL || g_str_has_prefix (user_name, "guest-"))
++                return FALSE;
++
++        return TRUE;
++}
++
++/* Everything that has to hold for the lock, at the start of the delay and
++ * again at its end. */
++gboolean
++gs_idle_lock_wanted (const GSIdleLockState *state)
++{
++        return state->is_unity
++            && !state->visible
++            && state->presence_idle
++            && state->lock_enabled
++            && state->can_lock
++            && !state->active
++            && !state->lock_pending
++            && !state->disarmed;
++}
++
++/* The delay starts only when the session becomes idle while not visible,
++ * or stops being visible while idle: never because a lock ended, and never
++ * on a repeated "not visible".  It is given up as soon as one condition no
++ * longer holds, such as the session coming back. */
++GSIdleLockAction
++gs_idle_lock_decide (const GSIdleLockState *before,
++                     const GSIdleLockState *now,
++                     gboolean               timer_running)
++{
++        gboolean wanted = gs_idle_lock_wanted (now);
++
++        if (timer_running)
++                return wanted ? GS_IDLE_LOCK_NOTHING : GS_IDLE_LOCK_CANCEL;
++
++        if (!wanted)
++                return GS_IDLE_LOCK_NOTHING;
++
++        if (!before->presence_idle && now->presence_idle)
++                return GS_IDLE_LOCK_START;
++
++        if (before->visible && !now->visible)
++                return GS_IDLE_LOCK_START;
++
++        return GS_IDLE_LOCK_NOTHING;
++}
++
++/* A session unlocked while it is not visible (at the greeter) is left
++ * alone until it has been visible again. */
++gboolean
++gs_idle_lock_disarmed_next (gboolean disarmed,
++                            gboolean unlocked,
++                            gboolean visible)
++{
++        if (visible)
++                return FALSE;
++
++        return disarmed || unlocked;
++}
+--- /dev/null
++++ b/src/gs-idle-lock.h
+@@ -0,0 +1,55 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * The idle lock of a Unity session while the session is not visible:
++ * the decisions, without any I/O.
++ */
++
++#ifndef __GS_IDLE_LOCK_H
++#define __GS_IDLE_LOCK_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++/* org.gnome.SessionManager.Presence status "idle" */
++#define GS_PRESENCE_STATUS_IDLE 3
++
++typedef struct
++{
++        gboolean is_unity;        /* a Unity session */
++        gboolean visible;         /* the session is on the active VT */
++        gboolean presence_idle;   /* the session manager says idle */
++        gboolean lock_enabled;    /* the session's "lock when idle" setting */
++        gboolean can_lock;        /* Unity would lock this user */
++        gboolean active;          /* our lock is up */
++        gboolean lock_pending;    /* logind asked for a lock, no unlock or lock since */
++        gboolean disarmed;        /* unlocked while not visible, not seen since */
++} GSIdleLockState;
++
++typedef enum
++{
++        GS_IDLE_LOCK_NOTHING,
++        GS_IDLE_LOCK_START,
++        GS_IDLE_LOCK_CANCEL
++} GSIdleLockAction;
++
++gboolean         gs_idle_lock_presence_idle (gboolean               known,
++                                             guint                  status);
++
++gboolean         gs_idle_lock_can_lock      (const char            *user_name,
++                                             gboolean               in_nopasswdlogin,
++                                             gboolean               disable_lock_screen);
++
++gboolean         gs_idle_lock_wanted        (const GSIdleLockState *state);
++
++GSIdleLockAction gs_idle_lock_decide        (const GSIdleLockState *before,
++                                             const GSIdleLockState *now,
++                                             gboolean               timer_running);
++
++gboolean         gs_idle_lock_disarmed_next (gboolean               disarmed,
++                                             gboolean               unlocked,
++                                             gboolean               visible);
++
++G_END_DECLS
++
++#endif /* __GS_IDLE_LOCK_H */
+--- /dev/null
++++ b/src/gs-idle-watch.c
+@@ -0,0 +1,316 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * What the idle lock of a Unity session is decided by: the session
++ * manager's presence status and the session's lock settings.
++ */
++
++#include "config.h"
++
++#include <sys/types.h>
++#include <grp.h>
++#include <pwd.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <gio/gio.h>
++
++#include "gs-idle-watch.h"
++#include "gs-idle-lock.h"
++#include "gs-debug.h"
++
++#define SM_NAME            "org.gnome.SessionManager"
++#define PRESENCE_PATH      "/org/gnome/SessionManager/Presence"
++#define PRESENCE_INTERFACE "org.gnome.SessionManager.Presence"
++
++#define SCREENSAVER_SCHEMA "org.gnome.desktop.screensaver"
++#define LOCK_ENABLED_KEY   "lock-enabled"
++#define LOCK_DELAY_KEY     "lock-delay"
++#define LOCKDOWN_SCHEMA    "org.gnome.desktop.lockdown"
++#define DISABLE_LOCK_KEY   "disable-lock-screen"
++#define NO_PASSWORD_GROUP  "nopasswdlogin"
++
++struct _GSIdleWatch
++{
++        GDBusConnection *connection;
++        GCancellable    *cancellable;   /* of the status read */
++        guint            sm_watch_id;
++        guint            status_id;
++
++        gboolean         status_known;
++        guint            status;
++
++        GSettings       *screensaver;
++        GSettings       *lockdown;
++        gboolean         in_no_password_group;
++
++        GSIdleWatchFunc  changed;
++        gpointer         user_data;
++};
++
++static void
++set_status (GSIdleWatch *watch,
++            gboolean     known,
++            guint        status)
++{
++        if (watch->status_known == known && (!known || watch->status == status))
++                return;
++
++        watch->status_known = known;
++        watch->status = status;
++        gs_debug ("Presence status: %s %u", known ? "known" : "unknown", status);
++        watch->changed (watch->user_data);
++}
++
++static void
++status_changed (GDBusConnection *connection,
++                const char      *sender,
++                const char      *path,
++                const char      *interface,
++                const char      *signal,
++                GVariant        *parameters,
++                gpointer         user_data)
++{
++        guint status;
++
++        if (!g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(u)")))
++                return;
++
++        g_variant_get (parameters, "(u)", &status);
++        set_status (user_data, TRUE, status);
++}
++
++static void
++status_read (GObject      *source,
++             GAsyncResult *result,
++             gpointer      user_data)
++{
++        GSIdleWatch *watch = user_data;
++        GVariant    *reply;
++        GVariant    *value = NULL;
++        GError      *error = NULL;
++
++        reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, &error);
++        if (reply == NULL) {
++                /* Cancelled: the watch may be gone. */
++                if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++                        gs_debug ("Presence status not read: %s", error->message);
++                g_error_free (error);
++                return;
++        }
++
++        g_variant_get (reply, "(v)", &value);
++        if (g_variant_is_of_type (value, G_VARIANT_TYPE_UINT32))
++                set_status (watch, TRUE, g_variant_get_uint32 (value));
++        g_variant_unref (value);
++        g_variant_unref (reply);
++}
++
++/* light-locker starts before the session manager: the status is unknown,
++ * which counts as not idle, until the manager is there and has answered. */
++static void
++sm_appeared (GDBusConnection *connection,
++             const char      *name,
++             const char      *owner,
++             gpointer         user_data)
++{
++        GSIdleWatch *watch = user_data;
++
++        g_cancellable_cancel (watch->cancellable);
++        g_object_unref (watch->cancellable);
++        watch->cancellable = g_cancellable_new ();
++
++        g_dbus_connection_call (connection, SM_NAME, PRESENCE_PATH,
++                                "org.freedesktop.DBus.Properties", "Get",
++                                g_variant_new ("(ss)", PRESENCE_INTERFACE, "status"),
++                                G_VARIANT_TYPE ("(v)"),
++                                G_DBUS_CALL_FLAGS_NO_AUTO_START, -1,
++                                watch->cancellable, status_read, watch);
++}
++
++static void
++sm_vanished (GDBusConnection *connection,
++             const char      *name,
++             gpointer         user_data)
++{
++        GSIdleWatch *watch = user_data;
++
++        g_cancellable_cancel (watch->cancellable);
++        set_status (watch, FALSE, 0);
++}
++
++static void
++setting_changed (GSettings  *settings,
++                 const char *key,
++                 gpointer    user_data)
++{
++        GSIdleWatch *watch = user_data;
++
++        watch->changed (watch->user_data);
++}
++
++/* The schemas are not ours and need not be installed: without them, or
++ * with keys of another type, there is nothing to decide by. */
++static GSettings *
++settings_with_key (const char         *schema_id,
++                   const char         *key1,
++                   const GVariantType *type1,
++                   const char         *key2,
++                   const GVariantType *type2)
++{
++        GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++        GSettingsSchema       *schema;
++        GSettings             *settings = NULL;
++        const char            *keys[2] = { key1, key2 };
++        const GVariantType    *types[2] = { type1, type2 };
++        gboolean               usable = TRUE;
++        int                    i;
++
++        schema = source != NULL ? g_settings_schema_source_lookup (source, schema_id, TRUE) : NULL;
++        if (schema == NULL)
++                return NULL;
++
++        for (i = 0; i < 2 && usable; i++) {
++                GSettingsSchemaKey *schema_key;
++
++                if (keys[i] == NULL)
++                        continue;
++                if (!g_settings_schema_has_key (schema, keys[i])) {
++                        usable = FALSE;
++                        break;
++                }
++                schema_key = g_settings_schema_get_key (schema, keys[i]);
++                usable = g_variant_type_equal (g_settings_schema_key_get_value_type (schema_key), types[i]);
++                g_settings_schema_key_unref (schema_key);
++        }
++
++        if (usable)
++                settings = g_settings_new_full (schema, NULL, NULL);
++        g_settings_schema_unref (schema);
++
++        return settings;
++}
++
++static gboolean
++user_in_group (const char *group_name)
++{
++        struct passwd *pw = getpwuid (getuid ());
++        struct group  *gr = getgrnam (group_name);
++        char         **member;
++
++        if (pw == NULL || gr == NULL)
++                return FALSE;
++
++        if (pw->pw_gid == gr->gr_gid)
++                return TRUE;
++
++        for (member = gr->gr_mem; member != NULL && *member != NULL; member++) {
++                if (strcmp (*member, pw->pw_name) == 0)
++                        return TRUE;
++        }
++
++        return FALSE;
++}
++
++/* NULL when the settings cannot be read or there is no session bus: then
++ * no idle lock is taken here, as before. */
++GSIdleWatch *
++gs_idle_watch_new (GSIdleWatchFunc changed,
++                   gpointer        user_data)
++{
++        GSIdleWatch *watch;
++        GSettings   *screensaver;
++        GSettings   *lockdown;
++
++        g_return_val_if_fail (changed != NULL, NULL);
++
++        screensaver = settings_with_key (SCREENSAVER_SCHEMA,
++                                         LOCK_ENABLED_KEY, G_VARIANT_TYPE_BOOLEAN,
++                                         LOCK_DELAY_KEY, G_VARIANT_TYPE_UINT32);
++        lockdown = settings_with_key (LOCKDOWN_SCHEMA,
++                                      DISABLE_LOCK_KEY, G_VARIANT_TYPE_BOOLEAN,
++                                      NULL, NULL);
++        if (screensaver == NULL || lockdown == NULL) {
++                g_warning ("No idle lock while the session is not visible: the settings %s or %s are not usable",
++                           SCREENSAVER_SCHEMA, LOCKDOWN_SCHEMA);
++                g_clear_object (&screensaver);
++                g_clear_object (&lockdown);
++                return NULL;
++        }
++
++        watch = g_new0 (GSIdleWatch, 1);
++        watch->changed = changed;
++        watch->user_data = user_data;
++        watch->screensaver = screensaver;
++        watch->lockdown = lockdown;
++        watch->in_no_password_group = user_in_group (NO_PASSWORD_GROUP);
++        watch->cancellable = g_cancellable_new ();
++
++        g_signal_connect (screensaver, "changed::" LOCK_ENABLED_KEY, G_CALLBACK (setting_changed), watch);
++        g_signal_connect (lockdown, "changed::" DISABLE_LOCK_KEY, G_CALLBACK (setting_changed), watch);
++        /* GSettings only reports changes of keys that have been read. */
++        g_settings_get_boolean (screensaver, LOCK_ENABLED_KEY);
++        g_settings_get_boolean (lockdown, DISABLE_LOCK_KEY);
++
++        watch->connection = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, NULL);
++        if (watch->connection == NULL) {
++                gs_idle_watch_free (watch);
++                return NULL;
++        }
++
++        watch->status_id = g_dbus_connection_signal_subscribe (watch->connection, SM_NAME,
++                                                               PRESENCE_INTERFACE, "StatusChanged",
++                                                               PRESENCE_PATH, NULL,
++                                                               G_DBUS_SIGNAL_FLAGS_NONE,
++                                                               status_changed, watch, NULL);
++        watch->sm_watch_id = g_bus_watch_name_on_connection (watch->connection, SM_NAME,
++                                                             G_BUS_NAME_WATCHER_FLAGS_NONE,
++                                                             sm_appeared, sm_vanished,
++                                                             watch, NULL);
++        return watch;
++}
++
++void
++gs_idle_watch_free (GSIdleWatch *watch)
++{
++        if (watch == NULL)
++                return;
++
++        if (watch->sm_watch_id != 0)
++                g_bus_unwatch_name (watch->sm_watch_id);
++        if (watch->status_id != 0)
++                g_dbus_connection_signal_unsubscribe (watch->connection, watch->status_id);
++        g_cancellable_cancel (watch->cancellable);
++        g_object_unref (watch->cancellable);
++        g_signal_handlers_disconnect_by_data (watch->screensaver, watch);
++        g_signal_handlers_disconnect_by_data (watch->lockdown, watch);
++        g_object_unref (watch->screensaver);
++        g_object_unref (watch->lockdown);
++        g_clear_object (&watch->connection);
++        g_free (watch);
++}
++
++gboolean
++gs_idle_watch_presence_idle (GSIdleWatch *watch)
++{
++        return gs_idle_lock_presence_idle (watch->status_known, watch->status);
++}
++
++gboolean
++gs_idle_watch_lock_enabled (GSIdleWatch *watch)
++{
++        return g_settings_get_boolean (watch->screensaver, LOCK_ENABLED_KEY);
++}
++
++guint
++gs_idle_watch_lock_delay (GSIdleWatch *watch)
++{
++        return g_settings_get_uint (watch->screensaver, LOCK_DELAY_KEY);
++}
++
++gboolean
++gs_idle_watch_can_lock (GSIdleWatch *watch)
++{
++        return gs_idle_lock_can_lock (g_get_user_name (),
++                                      watch->in_no_password_group,
++                                      g_settings_get_boolean (watch->lockdown, DISABLE_LOCK_KEY));
++}
+--- /dev/null
++++ b/src/gs-idle-watch.h
+@@ -0,0 +1,29 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * What the idle lock of a Unity session is decided by: the session
++ * manager's presence status and the session's lock settings.
++ */
++
++#ifndef __GS_IDLE_WATCH_H
++#define __GS_IDLE_WATCH_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++typedef struct _GSIdleWatch GSIdleWatch;
++
++typedef void (* GSIdleWatchFunc) (gpointer user_data);
++
++GSIdleWatch *gs_idle_watch_new           (GSIdleWatchFunc  changed,
++                                          gpointer         user_data);
++void         gs_idle_watch_free          (GSIdleWatch     *watch);
++
++gboolean     gs_idle_watch_presence_idle (GSIdleWatch     *watch);
++gboolean     gs_idle_watch_lock_enabled  (GSIdleWatch     *watch);
++guint        gs_idle_watch_lock_delay    (GSIdleWatch     *watch);
++gboolean     gs_idle_watch_can_lock      (GSIdleWatch     *watch);
++
++G_END_DECLS
++
++#endif /* __GS_IDLE_WATCH_H */
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -41,6 +41,8 @@
+ #include "gs-lock-after.h"
+ #include "gs-dm-request.h"
+ #include "gs-own-lock.h"
++#include "gs-idle-lock.h"
++#include "gs-idle-watch.h"
+ 
+ static void     gs_monitor_class_init (GSMonitorClass *klass);
+ static void     gs_monitor_init       (GSMonitor      *monitor);
+@@ -68,6 +70,12 @@ struct GSMonitorPrivate
+         guint            mapped : 1;
+         guint            round_asked : 1;       /* the last grab asked logind to lock */
+         guint            lock_owed : 1;         /* a lock failed while the session was not visible */
++        guint            logind_lock_pending : 1; /* logind asked for a lock, no unlock or lock since */
++        guint            idle_disarmed : 1;     /* unlocked while not visible, not seen since */
++
++        GSIdleWatch     *idle_watch;            /* Unity sessions only */
++        GSIdleLockState  idle_state;
++        guint            idle_lock_id;
+ 
+         gint64           last_ask;
+         gint64           echo_until;
+@@ -80,6 +88,9 @@ struct GSMonitorPrivate
+ 
+ G_DEFINE_TYPE (GSMonitor, gs_monitor, G_TYPE_OBJECT)
+ 
++static void idle_lock_update   (GSMonitor *monitor);
++static void idle_lock_unlocked (GSMonitor *monitor);
++
+ static void
+ gs_monitor_class_init (GSMonitorClass *klass)
+ {
+@@ -227,6 +238,8 @@ manager_activated_cb (GSManager *manager
+ {
+         monitor->priv->mapped = TRUE;
+         lock_owed_event (monitor, GS_OWED_ACTIVATED, FALSE);
++        monitor->priv->logind_lock_pending = FALSE;
++        idle_lock_update (monitor);
+ 
+         /* The delay is kept while locked, until a sleep is announced. */
+         if (! monitor->priv->sleep_announced)
+@@ -386,6 +399,78 @@ keyboard_busy_cb (gpointer data)
+         }
+ }
+ 
++/* The idle lock of a Unity session while the session is not visible. */
++static void
++idle_lock_read_state (GSMonitor       *monitor,
++                      GSIdleLockState *state)
++{
++        state->is_unity = TRUE;
++        state->visible = gs_manager_get_session_visible (monitor->priv->manager);
++        state->presence_idle = gs_idle_watch_presence_idle (monitor->priv->idle_watch);
++        state->lock_enabled = gs_idle_watch_lock_enabled (monitor->priv->idle_watch);
++        state->can_lock = gs_idle_watch_can_lock (monitor->priv->idle_watch);
++        state->active = gs_manager_get_active (monitor->priv->manager);
++        state->lock_pending = monitor->priv->logind_lock_pending;
++        state->disarmed = monitor->priv->idle_disarmed;
++}
++
++static gboolean
++idle_lock_timeout_cb (GSMonitor *monitor)
++{
++        GSIdleLockState now;
++
++        monitor->priv->idle_lock_id = 0;
++
++        idle_lock_read_state (monitor, &now);
++        monitor->priv->idle_state = now;
++        if (gs_idle_lock_wanted (&now)) {
++                gs_debug ("Idle while not visible: locking");
++                gs_monitor_lock_screen (monitor, FALSE);
++        }
++
++        return G_SOURCE_REMOVE;
++}
++
++static void
++idle_lock_update (GSMonitor *monitor)
++{
++        GSIdleLockState now;
++
++        if (monitor->priv->idle_watch == NULL)
++                return;
++
++        idle_lock_read_state (monitor, &now);
++        switch (gs_idle_lock_decide (&monitor->priv->idle_state, &now, monitor->priv->idle_lock_id != 0)) {
++        case GS_IDLE_LOCK_START:
++                monitor->priv->idle_lock_id = g_timeout_add_seconds (gs_idle_watch_lock_delay (monitor->priv->idle_watch),
++                                                                     (GSourceFunc) idle_lock_timeout_cb,
++                                                                     monitor);
++                break;
++        case GS_IDLE_LOCK_CANCEL:
++                g_source_remove (monitor->priv->idle_lock_id);
++                monitor->priv->idle_lock_id = 0;
++                break;
++        case GS_IDLE_LOCK_NOTHING:
++                break;
++        }
++        monitor->priv->idle_state = now;
++}
++
++static void
++idle_watch_changed_cb (gpointer user_data)
++{
++        idle_lock_update (user_data);
++}
++
++static void
++idle_lock_unlocked (GSMonitor *monitor)
++{
++        monitor->priv->logind_lock_pending = FALSE;
++        monitor->priv->idle_disarmed = gs_idle_lock_disarmed_next (monitor->priv->idle_disarmed, TRUE,
++                                                                   gs_manager_get_session_visible (monitor->priv->manager));
++        idle_lock_update (monitor);
++}
++
+ /* A grab that asked logind failed: lock through the display manager at once. */
+ static gboolean
+ asked_and_failed (GSMonitor *monitor)
+@@ -403,6 +488,10 @@ listener_locked_cb (GSListener *listener
+         gs_monitor_lock_screen (monitor, TRUE);
+         if (! own)
+                 monitor->priv->perform_lock = FALSE;
++
++        /* Not taken: it is with the session's lock fallback, or owed. */
++        monitor->priv->logind_lock_pending = ! gs_manager_get_active (monitor->priv->manager);
++        idle_lock_update (monitor);
+ }
+ 
+ static void
+@@ -433,6 +522,9 @@ listener_session_switched_cb (GSListener
+         if (!active)
+                 suspend_wait_end (monitor, TRUE);
+ 
++        monitor->priv->idle_disarmed = gs_idle_lock_disarmed_next (monitor->priv->idle_disarmed, FALSE, active);
++        idle_lock_update (monitor);
++
+         /* A lock that failed while the session was not visible: lock now,
+          * through the display manager at once if the grab fails again. */
+         if (active && monitor->priv->lock_owed) {
+@@ -457,6 +549,7 @@ listener_unlocked_inactive_cb (GSListene
+                 gs_listener_delay_suspend (monitor->priv->listener);
+         suspend_wait_end (monitor, TRUE);
+         lock_owed_event (monitor, GS_OWED_UNLOCKED, FALSE);
++        idle_lock_unlocked (monitor);
+ }
+ 
+ static gboolean
+@@ -491,13 +584,17 @@ listener_active_changed_cb (GSListener *
+         }
+ 
+         ret = TRUE;
+-        if (active)
++        if (active) {
+                 lock_owed_event (monitor, GS_OWED_ACTIVATED, FALSE);
++                monitor->priv->logind_lock_pending = FALSE;
++                idle_lock_update (monitor);
++        }
+ 
+  done:
+         if (!active) {
+                 monitor->priv->mapped = FALSE;
+                 lock_owed_event (monitor, GS_OWED_UNLOCKED, FALSE);
++                idle_lock_unlocked (monitor);
+                 suspend_wait_end (monitor, TRUE);
+         }
+ 
+@@ -767,6 +864,12 @@ gs_monitor_init (GSMonitor *monitor)
+         monitor->priv->last_ask = GS_OWN_LOCK_NEVER;
+         monitor->priv->echo_until = GS_OWN_LOCK_NEVER;
+         gs_manager_set_keyboard_busy_func (monitor->priv->manager, keyboard_busy_cb, monitor);
++
++        /* The shell of a Unity session does not act on "idle" while the
++         * session is not visible; other desktops have their own idle lock. */
++        monitor->priv->idle_state.visible = TRUE;
++        if (gs_desktop_is_unity (g_getenv ("XDG_CURRENT_DESKTOP")))
++                monitor->priv->idle_watch = gs_idle_watch_new (idle_watch_changed_cb, monitor);
+ }
+ 
+ static void
+@@ -784,6 +887,10 @@ gs_monitor_finalize (GObject *object)
+         suspend_wait_end (monitor, FALSE);
+         if (monitor->priv->request_id != 0)
+                 g_source_remove (monitor->priv->request_id);
++        if (monitor->priv->idle_lock_id != 0)
++                g_source_remove (monitor->priv->idle_lock_id);
++        gs_idle_watch_free (monitor->priv->idle_watch);
++        monitor->priv->idle_watch = NULL;
+         disconnect_conf_signals (monitor);
+         disconnect_listener_signals (monitor);
+         disconnect_manager_signals (monitor);
+--- /dev/null
++++ b/src/test-idle-lock.c
+@@ -0,0 +1,214 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Tests for the decisions of the idle lock taken while the session is not
++ * visible (gs-idle-lock.c).
++ */
++
++#include "config.h"
++
++#include <glib.h>
++
++#include "gs-idle-lock.h"
++
++/* Away from its VT, idle, and everything else as on a default system. */
++static const GSIdleLockState AWAY_IDLE = {
++        .is_unity = TRUE, .visible = FALSE, .presence_idle = TRUE, .lock_enabled = TRUE,
++        .can_lock = TRUE, .active = FALSE, .lock_pending = FALSE, .disarmed = FALSE
++};
++
++static void
++test_presence (void)
++{
++        g_assert_true (gs_idle_lock_presence_idle (TRUE, 3));
++        g_assert_false (gs_idle_lock_presence_idle (TRUE, 0));
++        g_assert_false (gs_idle_lock_presence_idle (TRUE, 1));
++        g_assert_false (gs_idle_lock_presence_idle (TRUE, 2));
++        g_assert_false (gs_idle_lock_presence_idle (TRUE, 4));
++        /* no session manager, or its status not read yet: not idle */
++        g_assert_false (gs_idle_lock_presence_idle (FALSE, 3));
++}
++
++static void
++test_can_lock (void)
++{
++        g_assert_true (gs_idle_lock_can_lock ("mike", FALSE, FALSE));
++        g_assert_false (gs_idle_lock_can_lock ("guest-x3Kq", FALSE, FALSE));
++        g_assert_true (gs_idle_lock_can_lock ("guest", FALSE, FALSE));
++        g_assert_true (gs_idle_lock_can_lock ("a-guest-b", FALSE, FALSE));
++        g_assert_false (gs_idle_lock_can_lock ("mike", TRUE, FALSE));
++        g_assert_false (gs_idle_lock_can_lock ("mike", FALSE, TRUE));
++        g_assert_false (gs_idle_lock_can_lock (NULL, FALSE, FALSE));
++}
++
++static void
++test_wanted (void)
++{
++        GSIdleLockState s;
++
++        g_assert_true (gs_idle_lock_wanted (&AWAY_IDLE));
++
++        /* each condition alone prevents it */
++        s = AWAY_IDLE; s.is_unity = FALSE;      g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.visible = TRUE;        g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.presence_idle = FALSE; g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.lock_enabled = FALSE;  g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.can_lock = FALSE;      g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.active = TRUE;         g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.lock_pending = TRUE;   g_assert_false (gs_idle_lock_wanted (&s));
++        s = AWAY_IDLE; s.disarmed = TRUE;       g_assert_false (gs_idle_lock_wanted (&s));
++}
++
++static void
++test_starts_on_the_two_edges (void)
++{
++        GSIdleLockState before;
++
++        /* becomes idle while away */
++        before = AWAY_IDLE; before.presence_idle = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_START);
++
++        /* leaves its VT while idle */
++        before = AWAY_IDLE; before.visible = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_START);
++
++        /* a running delay is not started again */
++        before = AWAY_IDLE; before.presence_idle = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, TRUE), ==, GS_IDLE_LOCK_NOTHING);
++}
++
++static void
++test_no_start_without_an_edge (void)
++{
++        GSIdleLockState before;
++
++        /* a repeated "not visible" while idle */
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++
++        /* our lock ended (unlocked from a text VT, or the lock window went) */
++        before = AWAY_IDLE; before.active = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++
++        /* the lock setting was switched on, a pending logind lock ended */
++        before = AWAY_IDLE; before.lock_enabled = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++        before = AWAY_IDLE; before.lock_pending = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++        before = AWAY_IDLE; before.can_lock = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &AWAY_IDLE, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++}
++
++static void
++test_edges_need_every_condition (void)
++{
++        GSIdleLockState before, now;
++        int i;
++
++        for (i = 0; i < 6; i++) {
++                now = AWAY_IDLE;
++                switch (i) {
++                case 0: now.is_unity = FALSE; break;
++                case 1: now.lock_enabled = FALSE; break;
++                case 2: now.can_lock = FALSE; break;
++                case 3: now.active = TRUE; break;
++                case 4: now.lock_pending = TRUE; break;
++                case 5: now.disarmed = TRUE; break;
++                }
++                before = now; before.presence_idle = FALSE;
++                g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++                before = now; before.visible = TRUE;
++                g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++        }
++
++        /* becomes idle on its own VT: the shell's business */
++        now = AWAY_IDLE; now.visible = TRUE;
++        before = now; before.presence_idle = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++
++        /* leaves its VT while not idle */
++        now = AWAY_IDLE; now.presence_idle = FALSE;
++        before = now; before.visible = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++}
++
++static void
++test_cancel (void)
++{
++        GSIdleLockState now;
++
++        /* back on its VT during the delay */
++        now = AWAY_IDLE; now.visible = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &now, TRUE), ==, GS_IDLE_LOCK_CANCEL);
++        /* no longer idle, the setting switched off, a lock came another way */
++        now = AWAY_IDLE; now.presence_idle = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &now, TRUE), ==, GS_IDLE_LOCK_CANCEL);
++        now = AWAY_IDLE; now.lock_enabled = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &now, TRUE), ==, GS_IDLE_LOCK_CANCEL);
++        now = AWAY_IDLE; now.active = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &now, TRUE), ==, GS_IDLE_LOCK_CANCEL);
++        now = AWAY_IDLE; now.lock_pending = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &now, TRUE), ==, GS_IDLE_LOCK_CANCEL);
++        /* nothing to cancel without a running delay */
++        now = AWAY_IDLE; now.visible = TRUE;
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++        /* and a delay whose conditions hold runs on */
++        g_assert_cmpint (gs_idle_lock_decide (&AWAY_IDLE, &AWAY_IDLE, TRUE), ==, GS_IDLE_LOCK_NOTHING);
++}
++
++static void
++test_disarmed (void)
++{
++        /* unlocked while not visible: disarmed, and stays so while away */
++        g_assert_true (gs_idle_lock_disarmed_next (FALSE, TRUE, FALSE));
++        g_assert_true (gs_idle_lock_disarmed_next (TRUE, FALSE, FALSE));
++        /* seen again: armed, also when the unlock comes on its own VT */
++        g_assert_false (gs_idle_lock_disarmed_next (TRUE, FALSE, TRUE));
++        g_assert_false (gs_idle_lock_disarmed_next (FALSE, TRUE, TRUE));
++        g_assert_false (gs_idle_lock_disarmed_next (FALSE, FALSE, FALSE));
++}
++
++static void
++test_unlock_at_the_greeter (void)
++{
++        GSIdleLockState before, now;
++
++        /* Behind the greeter for longer than the idle time: idle, locked.
++         * The password is given: unlocked while still not visible. */
++        before = AWAY_IDLE; before.active = TRUE;
++        now = AWAY_IDLE;
++        now.disarmed = gs_idle_lock_disarmed_next (FALSE, TRUE, now.visible);
++        g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++
++        /* the seat's active session changes once more before ours is shown */
++        before = now;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++
++        /* shown: armed again, and nothing to do while visible */
++        before = now;
++        now.visible = TRUE;
++        now.disarmed = gs_idle_lock_disarmed_next (now.disarmed, FALSE, now.visible);
++        g_assert_false (now.disarmed);
++        g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_NOTHING);
++
++        /* left again while still idle: the ordinary case */
++        before = now;
++        now.visible = FALSE;
++        g_assert_cmpint (gs_idle_lock_decide (&before, &now, FALSE), ==, GS_IDLE_LOCK_START);
++}
++
++int
++main (int argc, char **argv)
++{
++        g_test_init (&argc, &argv, NULL);
++
++        g_test_add_func ("/idle-lock/presence", test_presence);
++        g_test_add_func ("/idle-lock/can-lock", test_can_lock);
++        g_test_add_func ("/idle-lock/wanted", test_wanted);
++        g_test_add_func ("/idle-lock/starts-on-the-two-edges", test_starts_on_the_two_edges);
++        g_test_add_func ("/idle-lock/no-start-without-an-edge", test_no_start_without_an_edge);
++        g_test_add_func ("/idle-lock/edges-need-every-condition", test_edges_need_every_condition);
++        g_test_add_func ("/idle-lock/cancel", test_cancel);
++        g_test_add_func ("/idle-lock/disarmed", test_disarmed);
++        g_test_add_func ("/idle-lock/unlock-at-the-greeter", test_unlock_at_the_greeter);
++
++        return g_test_run ();
++}
