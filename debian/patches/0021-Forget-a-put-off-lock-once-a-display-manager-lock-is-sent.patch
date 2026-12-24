@@ -4,11 +4,16 @@ Subject: Forget a put-off lock once a display manager lock is sent
 
 With late locking, or with the lid closed, a lock is put off until the
 unblank or until the lid opens (perform_lock). When a display manager
-lock went out in between by another path (a suspend whose lock could not
+lock goes out in between by another path (a suspend whose lock could not
 grab, a lock made good at the return of the session), the put-off one
-was still sent afterwards: one lock too many, after the unlock. A
-display manager lock that is really sent now is the put-off lock; one
+was forgotten only when the display manager's own lock request came back
+through logind; an unblank handled before that sent it once more. It is
+now forgotten at the moment a display manager lock is really sent; one
 that is dropped or refused leaves it put off.
+
+Covered by a unit test. On the test machine the display manager's
+request came first in the row that was run, with and without this
+change.
 
 Forwarded: no
 Last-Update: 2026-12-24

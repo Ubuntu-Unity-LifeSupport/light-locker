@@ -10,13 +10,16 @@ light-locker (1.8.0-3ubuntu4+unity9) resolute; urgency=medium
     A session left for longer than the idle time is therefore locked when
     one comes back from a text console, also after work there: the
     graphical session got no input meanwhile.
+    After such a lock, when one comes back to the session, the screen
+    stays black for about 11 s before the login screen comes, and keys do
+    nothing in that time.
     Other desktops are unchanged.
-  * d/p/0021: with late locking, a lock put off until the unblank is not
-    sent a second time when a display manager lock has gone out in
-    between.
+  * d/p/0021: with late locking, a lock put off until the unblank is
+    forgotten as soon as a display manager lock is sent, not only when
+    the display manager's own request comes back.
   * d/p/0019: header completed; no change of code.
 
- -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Thu, 24 Dec 2026 07:50:07 +0000
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Thu, 24 Dec 2026 12:48:43 +0000
 
 light-locker (1.8.0-3ubuntu4+unity8) resolute; urgency=medium
 
