@@ -1,3 +1,43 @@
+light-locker (1.8.0-3ubuntu4+unity10) resolute; urgency=medium
+
+  * d/p/0022: in a Unity session, when a locked session is shown again (a
+    VT key back from the login screen, or the return from a text console
+    after the idle lock was taken there), light-locker asks for the login
+    screen after about one second instead of leaving its own lock window
+    up for 10 s. The black screen that does not react to keys, named in
+    the previous entry, is thereby a few seconds long instead of about
+    11. The request is given up if the session was unlocked or left
+    again in that second, or the lid is closed; the 10 s timer stays as
+    the repeat. Other desktops are unchanged.
+  * d/p/0023: when the session is unlocked, light-locker ends what it had
+    stored or timed for the display manager before: a lock or switch
+    request whose one second timer was running, and a lock put off until
+    the unblank or until the lid is opened. Before, such a request was
+    sent all the same and the login screen came up again over the session
+    that had just been opened. On every desktop.
+  * d/p/0024: the two timers that ask the display manager for the login
+    screen (10 s after a locked session is shown; the one second timer of
+    a request) let the bus messages and X events that are already there
+    go first. After a moment in which light-locker did not get to run,
+    an unlock that had arrived meanwhile is handled before such a timer
+    and ends it, instead of the login screen coming up once more. The
+    timers that lock keep their priority.
+  * d/p/0025: when a lock was put off until the lid is opened, the opened
+    lid is now also noted for the timer that brings the login screen.
+    Outside a Unity session a locked session shown again could stay on
+    light-locker's own window.
+  * d/p/0026: before a lock that the session or light-locker itself asks
+    for, light-locker handles what logind has sent so far. It waits at
+    most 0.2 s for logind's answer.
+  * d/control: Breaks: unity (<< 7.7.1+26.04.20260306-0ubuntu3+unity30).
+    With an older unity the faster return could end in a screen that
+    goes black again after the right password, or in a second lock
+    (repaired in unity by UNITY-20261224-004 and UNITY-20261225-007).
+    Log out and in after the update: both programs are started with the
+    session (UNITY-20261225-002).
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Wed, 30 Dec 2026 05:24:59 +0000
+
 light-locker (1.8.0-3ubuntu4+unity9) resolute; urgency=medium
 
   * d/p/0020: in a Unity session the idle lock is also taken while the
