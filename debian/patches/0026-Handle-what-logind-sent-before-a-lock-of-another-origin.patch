@@ -1,0 +1,957 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sun, 27 Dec 2026 19:27:43 +0000
+Subject: Handle what logind sent before a lock of another origin
+
+A lock is asked of light-locker from two sides: by logind, over the
+system bus, and by the session itself, over the session bus
+(org.freedesktop.ScreenSaver.Lock, org.gnome.ScreenSaver.Lock) or by
+light-locker's own timers. The two sides have no common order.
+
+Before a lock of the session's side light-locker now handles what logind
+has sent so far. It sends logind a Ping: the answer comes after every
+signal sent before it, and libdbus leaves those in its queue, in order,
+for the dispatch that follows. It waits at most 200 ms for the answer;
+after a time-out logind is not asked again for 5 s. Called while a message
+of the system bus is being handled, the function returns at once.
+
+The lock timer after the blank (not used in a Unity session) counts from
+the blank. When an unlock is handled at that point, the delay is counted
+anew if the screen is still blank.
+
+test-catch-up runs the listener against a stand-in logind that sends its
+signals and holds its answers in a set order.
+
+Forwarded: no
+Last-Update: 2026-12-27
+Assisted-by: LLM claude-opus-5-6
+---
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -134,7 +134,7 @@ preview_LDADD =		\
+ 	$(SAVER_LIBS)			\
+ 	$(NULL)
+ 
+-check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock test-idle-lock test-timer-order
++check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock test-idle-lock test-timer-order test-catch-up
+ TESTS = $(check_PROGRAMS)
+ 
+ test_listener_inhibit_SOURCES =	\
+@@ -143,6 +143,8 @@ test_listener_inhibit_SOURCES =	\
+ 	gs-listener-dbus.h	\
+ 	gs-lock-after.c		\
+ 	gs-lock-after.h		\
++	gs-own-lock.c		\
++	gs-own-lock.h		\
+ 	gs-debug.c		\
+ 	gs-debug.h		\
+ 	gs-bus.h		\
+@@ -254,6 +256,30 @@ test_timer_order_LDADD =	\
+ 	$(LIGHT_LOCKER_LIBS)	\
+ 	$(NULL)
+ 
++test_catch_up_SOURCES =		\
++	test-catch-up.c		\
++	gs-listener-dbus.c	\
++	gs-listener-dbus.h	\
++	gs-lock-after.c		\
++	gs-lock-after.h		\
++	gs-own-lock.h		\
++	gs-debug.c		\
++	gs-debug.h		\
++	gs-bus.h		\
++	$(listener_extra_sources)	\
++	$(BUILT_SOURCES)	\
++	$(NULL)
++
++# access as above; the clock is the test's own; more time for an answer on
++# a busy machine
++test_catch_up_CPPFLAGS = $(AM_CPPFLAGS) -DCATCH_UP_ASK_MS=1000
++test_catch_up_LDFLAGS = -Wl,--wrap=access
++
++test_catch_up_LDADD =		\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(SYSTEMD_LIBS)		\
++	$(NULL)
++
+ EXTRA_DIST =				\
+ 	debug-screensaver.sh		\
+ 	gs-marshal.list			\
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -53,6 +53,7 @@
+ #include "gs-bus.h"
+ #include "gs-session-inhibit.h"
+ #include "gs-lock-after.h"
++#include "gs-own-lock.h"
+ 
+ /* this is for dbus < 0.3 */
+ #if ((DBUS_VERSION_MAJOR == 0) && (DBUS_VERSION_MINOR < 30))
+@@ -72,6 +73,12 @@ static DBusHandlerResult gs_listener_mes
+ 
+ #define GS_LISTENER_GET_PRIVATE(o) (G_TYPE_INSTANCE_GET_PRIVATE ((o), GS_TYPE_LISTENER, GSListenerPrivate))
+ 
++#ifndef CATCH_UP_ASK_MS
++#define CATCH_UP_ASK_MS       200
++#endif
++#define CATCH_UP_DISPATCH_US  G_USEC_PER_SEC
++#define CATCH_UP_PAUSE_US     (5 * G_USEC_PER_SEC)
++
+ struct GSListenerPrivate
+ {
+         DBusConnection *connection;
+@@ -79,6 +86,9 @@ struct GSListenerPrivate
+ 
+         guint           active : 1;
+         guint           lid_closed : 1;
++        guint           in_system_message : 1;
++        guint           unlock_handled : 1;
++        gint64          catch_up_timed_out;
+         guint           blanked : 1;
+         time_t          blanked_start;
+         guint           reported_active : 1;
+@@ -1162,6 +1172,7 @@ listener_dbus_handle_session_message (GS
+ 
+         if (dbus_message_is_method_call (message, GS_INTERFACE, "Lock")) {
+                 gs_debug ("Received Lock request");
++                gs_listener_catch_up (listener);
+                 g_signal_emit (listener, signals [LOCK], 0);
+                 return send_success_reply (connection, message);
+         }
+@@ -1196,6 +1207,7 @@ listener_dbus_handle_session_message (GS
+         }
+         if (dbus_message_is_method_call (message, GS_INTERFACE_GNOME, "Lock")) {
+                 gs_debug ("Received Lock request");
++                gs_listener_catch_up (listener);
+                 g_signal_emit (listener, signals [LOCK], 0);
+                 return send_success_reply (connection, message);
+         }
+@@ -1507,6 +1519,7 @@ listener_dbus_handle_system_message (DBu
+                 if (dbus_message_is_signal (message, SYSTEMD_LOGIND_SESSION_INTERFACE, "Unlock")) {
+                         if (_listener_message_path_is_our_session (listener, message)) {
+                                 gs_debug ("systemd requested session unlock");
++                                listener->priv->unlock_handled = TRUE;
+                                 if (listener->priv->active)
+                                         gs_listener_set_active (listener, FALSE);
+                                 else
+@@ -1770,12 +1783,82 @@ listener_dbus_filter_function (DBusConne
+         return DBUS_HANDLER_RESULT_HANDLED;
+ }
+ 
++/* Handle what logind has sent so far, before a lock that logind did not ask
++ * for, so that both are taken in the order in which they came.  The answer
++ * to the Ping comes after all that and leaves it queued, in order.  Without
++ * an answer nothing is handled: the handlers wait for logind as well.
++ * Returns whether an unlock of our session was handled. */
++gboolean
++gs_listener_catch_up (GSListener *listener)
++{
++#ifdef WITH_SYSTEMD
++        DBusConnection *connection = listener->priv->system_connection;
++        DBusMessage    *message;
++        DBusMessage    *reply;
++        DBusError       error;
++        gint64          end;
++
++        if (connection == NULL || ! listener->priv->have_systemd)
++                return FALSE;
++
++        /* a dispatch inside a dispatch waits for itself */
++        if (listener->priv->in_system_message)
++                return FALSE;
++
++        if (listener->priv->catch_up_timed_out != GS_OWN_LOCK_NEVER
++            && gs_own_lock_now () - listener->priv->catch_up_timed_out < CATCH_UP_PAUSE_US)
++                return FALSE;
++
++        message = dbus_message_new_method_call (SYSTEMD_LOGIND_SERVICE,
++                                                SYSTEMD_LOGIND_PATH,
++                                                DBUS_INTERFACE_PEER,
++                                                "Ping");
++        if (message == NULL) {
++                gs_debug ("Couldn't allocate the dbus message");
++                return FALSE;
++        }
++        dbus_message_set_auto_start (message, FALSE);
++
++        dbus_error_init (&error);
++        reply = dbus_connection_send_with_reply_and_block (connection, message, CATCH_UP_ASK_MS, &error);
++        dbus_message_unref (message);
++
++        if (reply == NULL) {
++                gs_debug ("No answer from logind: %s", error.message);
++                if (dbus_error_has_name (&error, DBUS_ERROR_NO_REPLY)
++                    || dbus_error_has_name (&error, DBUS_ERROR_TIMEOUT))
++                        listener->priv->catch_up_timed_out = gs_own_lock_now ();
++                dbus_error_free (&error);
++                return FALSE;
++        }
++        dbus_message_unref (reply);
++
++        listener->priv->unlock_handled = FALSE;
++        dbus_connection_ref (connection);
++        end = g_get_monotonic_time () + CATCH_UP_DISPATCH_US;
++        while (dbus_connection_dispatch (connection) == DBUS_DISPATCH_DATA_REMAINS) {
++                if (listener->priv->system_connection != connection)
++                        break;
++                if (g_get_monotonic_time () >= end) {
++                        gs_debug ("Messages of the system bus left after the time given");
++                        break;
++                }
++        }
++        dbus_connection_unref (connection);
++
++        return listener->priv->unlock_handled;
++#else
++        return FALSE;
++#endif
++}
++
+ static DBusHandlerResult
+ listener_dbus_system_filter_function (DBusConnection *connection,
+                                       DBusMessage    *message,
+                                       void           *user_data)
+ {
+         GSListener *listener = GS_LISTENER (user_data);
++        DBusHandlerResult result;
+         const char *path;
+ 
+         path = dbus_message_get_path (message);
+@@ -1791,7 +1874,11 @@ listener_dbus_system_filter_function (DB
+ 
+                 g_timeout_add (10000, (GSourceFunc)reinit_dbus, listener);
+         } else {
+-                return listener_dbus_handle_system_message (connection, message, user_data, FALSE);
++                listener->priv->in_system_message = TRUE;
++                result = listener_dbus_handle_system_message (connection, message, user_data, FALSE);
++                listener->priv->in_system_message = FALSE;
++
++                return result;
+         }
+ 
+         return DBUS_HANDLER_RESULT_HANDLED;
+@@ -2713,6 +2800,7 @@ gs_listener_init (GSListener *listener)
+         GDBusConnection *session_bus;
+ 
+         listener->priv = GS_LISTENER_GET_PRIVATE (listener);
++        listener->priv->catch_up_timed_out = GS_OWN_LOCK_NEVER;
+ 
+ #ifdef WITH_SYSTEMD
+         /* check if logind is running */
+--- a/src/gs-listener-dbus.h
++++ b/src/gs-listener-dbus.h
+@@ -85,6 +85,7 @@ void        gs_listener_send_switch_gree
+ gboolean    gs_listener_send_lock_session       (GSListener *listener);
+ gboolean    gs_listener_ask_logind_lock         (GSListener *listener);
+ gboolean    gs_listener_is_lid_closed           (GSListener *listener);
++gboolean    gs_listener_catch_up                (GSListener *listener);
+ 
+ void        gs_listener_delay_suspend           (GSListener *listener);
+ void        gs_listener_resume_suspend          (GSListener *listener);
+--- a/src/gs-lock-after.c
++++ b/src/gs-lock-after.c
+@@ -37,3 +37,18 @@ gs_lock_after_for_desktop (guint       c
+ {
+         return gs_desktop_is_unity (current_desktop) ? 0 : configured;
+ }
++
++/* What the lock timer does when it is due and what logind sent before has
++ * been handled.  An unlock among that ended the time the timer counted. */
++GSLockTimerAction
++gs_lock_timer_due (gboolean unlocked,
++                   gboolean active,
++                   gboolean blank)
++{
++        if (active)
++                return GS_LOCK_TIMER_NOTHING;
++        if (! unlocked)
++                return GS_LOCK_TIMER_LOCK;
++
++        return blank ? GS_LOCK_TIMER_START_AGAIN : GS_LOCK_TIMER_NOTHING;
++}
+--- a/src/gs-lock-after.h
++++ b/src/gs-lock-after.h
+@@ -20,6 +20,16 @@ gboolean gs_desktop_is_unity (const char
+ guint gs_lock_after_for_desktop (guint       configured,
+                                  const char *current_desktop);
+ 
++typedef enum {
++        GS_LOCK_TIMER_NOTHING,
++        GS_LOCK_TIMER_LOCK,
++        GS_LOCK_TIMER_START_AGAIN
++} GSLockTimerAction;
++
++GSLockTimerAction gs_lock_timer_due (gboolean unlocked,
++                                     gboolean active,
++                                     gboolean blank);
++
+ G_END_DECLS
+ 
+ #endif /* __GS_LOCK_AFTER_H */
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -291,6 +291,20 @@ static void
+ manager_lock_cb (GSManager *manager,
+                  GSMonitor *monitor)
+ {
++        gboolean unlocked = gs_listener_catch_up (monitor->priv->listener);
++
++        switch (gs_lock_timer_due (unlocked,
++                                   gs_manager_get_active (manager),
++                                   gs_manager_get_blank_screen (manager))) {
++        case GS_LOCK_TIMER_LOCK:
++                break;
++        case GS_LOCK_TIMER_START_AGAIN:
++                gs_manager_set_blank_screen (manager, TRUE);
++                return;
++        case GS_LOCK_TIMER_NOTHING:
++                return;
++        }
++
+         gs_monitor_lock_screen (monitor, FALSE);
+         if (monitor->priv->late_locking) {
+                 monitor->priv->perform_lock = TRUE;
+@@ -452,6 +466,7 @@ idle_lock_timeout_cb (GSMonitor *monitor
+ 
+         monitor->priv->idle_lock_id = 0;
+ 
++        gs_listener_catch_up (monitor->priv->listener);
+         idle_lock_read_state (monitor, &now);
+         monitor->priv->idle_state = now;
+         if (gs_idle_lock_wanted (&now)) {
+--- a/src/test-lock-after.c
++++ b/src/test-lock-after.c
+@@ -54,6 +54,20 @@ test_desktop_is_unity (void)
+         g_assert_false (gs_desktop_is_unity (""));
+ }
+ 
++static void
++test_timer_due (void)
++{
++        /* no unlock came in: the lock is taken */
++        g_assert_cmpint (gs_lock_timer_due (FALSE, FALSE, TRUE), ==, GS_LOCK_TIMER_LOCK);
++        g_assert_cmpint (gs_lock_timer_due (FALSE, FALSE, FALSE), ==, GS_LOCK_TIMER_LOCK);
++        /* unlocked just now: the delay is counted anew while blank */
++        g_assert_cmpint (gs_lock_timer_due (TRUE, FALSE, TRUE), ==, GS_LOCK_TIMER_START_AGAIN);
++        g_assert_cmpint (gs_lock_timer_due (TRUE, FALSE, FALSE), ==, GS_LOCK_TIMER_NOTHING);
++        /* locked just now */
++        g_assert_cmpint (gs_lock_timer_due (FALSE, TRUE, TRUE), ==, GS_LOCK_TIMER_NOTHING);
++        g_assert_cmpint (gs_lock_timer_due (TRUE, TRUE, TRUE), ==, GS_LOCK_TIMER_NOTHING);
++}
++
+ int
+ main (int argc, char **argv)
+ {
+@@ -64,6 +78,7 @@ main (int argc, char **argv)
+         g_test_add_func ("/lock-after/whole-names-only", test_whole_names_only);
+         g_test_add_func ("/lock-after/no-desktop", test_no_desktop);
+         g_test_add_func ("/lock-after/desktop-is-unity", test_desktop_is_unity);
++        g_test_add_func ("/lock-after/timer-due", test_timer_due);
+ 
+         return g_test_run ();
+ }
+--- /dev/null
++++ b/src/test-catch-up.c
+@@ -0,0 +1,603 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Tests of the order between a lock that does not come from logind and what
++ * logind sent before it (gs_listener_catch_up): the real listener on private
++ * buses and a stand-in logind that sends its signals and holds its answers
++ * as the case says.  The main loop never runs: the tests hand out the
++ * messages themselves.  Every case runs in its own process.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <string.h>
++#include <unistd.h>
++#include <gio/gio.h>
++#include <dbus/dbus.h>
++
++#include "gs-listener-dbus.h"
++#include "gs-own-lock.h"
++#include "gs-debug.h"
++
++#define SESSION_PATH "/org/freedesktop/login1/session/test"
++#define OTHER_PATH   "/org/freedesktop/login1/session/other"
++#define SEAT_PATH    "/org/freedesktop/login1/seat/seat0"
++#define PROPERTIES   "org.freedesktop.DBus.Properties"
++#define MS           G_GINT64_CONSTANT (1000)
++
++/* the listener looks for logind's seats directory (--wrap=access) */
++int __real_access (const char *path, int mode);
++
++int
++__wrap_access (const char *path, int mode)
++{
++        if (g_strcmp0 (path, "/run/systemd/seats/") == 0)
++                return 0;
++        return __real_access (path, mode);
++}
++
++/* the listener's clock (in place of gs-own-lock.c): time can be let pass */
++static gint64 time_passed;
++
++gint64
++gs_own_lock_now (void)
++{
++        return g_get_monotonic_time () + time_passed;
++}
++
++/* The stand-in logind, on its own thread: the listener asks it with
++ * blocking calls. */
++typedef enum { PING_ANSWER, PING_SILENT, PING_ERROR } PingMode;
++
++static PingMode    ping_mode;
++static const char *before_answer;       /* signals sent when the Ping came */
++static gboolean    get_silent;
++static guint       get_delay_ms;
++static gint        pings;
++static gint        gets;
++static gint        ready;
++static gpointer    to_send;
++
++static void
++logind_send (DBusConnection *connection, char kind)
++{
++        DBusMessage *message;
++        DBusMessageIter iter, sub;
++        dbus_bool_t yes = TRUE;
++        const char *interface = "org.freedesktop.login1.Seat";
++        const char *property = kind == 'A' ? "ActiveSession" : "IdleHint";
++
++        switch (kind) {
++        case 'U':
++        case 'O':
++                message = dbus_message_new_signal (kind == 'U' ? SESSION_PATH : OTHER_PATH,
++                                                   "org.freedesktop.login1.Session", "Unlock");
++                break;
++        case 'L':
++                message = dbus_message_new_signal (SESSION_PATH, "org.freedesktop.login1.Session", "Lock");
++                break;
++        case 'S':
++                message = dbus_message_new_signal ("/org/freedesktop/login1",
++                                                   "org.freedesktop.login1.Manager", "PrepareForSleep");
++                dbus_message_append_args (message, DBUS_TYPE_BOOLEAN, &yes, DBUS_TYPE_INVALID);
++                break;
++        case 'A':
++        case 'P':
++                message = dbus_message_new_signal (SEAT_PATH, PROPERTIES, "PropertiesChanged");
++                dbus_message_iter_init_append (message, &iter);
++                dbus_message_iter_append_basic (&iter, DBUS_TYPE_STRING, &interface);
++                dbus_message_iter_open_container (&iter, DBUS_TYPE_ARRAY, "{sv}", &sub);
++                dbus_message_iter_close_container (&iter, &sub);
++                dbus_message_iter_open_container (&iter, DBUS_TYPE_ARRAY, "s", &sub);
++                dbus_message_iter_append_basic (&sub, DBUS_TYPE_STRING, &property);
++                dbus_message_iter_close_container (&iter, &sub);
++                break;
++        default:
++                g_assert_not_reached ();
++        }
++        dbus_connection_send (connection, message, NULL);
++        dbus_message_unref (message);
++}
++
++static void
++logind_send_all (DBusConnection *connection, const char *kinds)
++{
++        for (; kinds != NULL && *kinds != '\0'; kinds++)
++                logind_send (connection, *kinds);
++        dbus_connection_flush (connection);
++}
++
++static void
++logind_answer (DBusConnection *connection, DBusMessage *call)
++{
++        DBusMessage *reply;
++        DBusMessageIter iter, sub;
++        dbus_bool_t yes = TRUE;
++        const char *path = SESSION_PATH;
++
++        if (dbus_message_is_method_call (call, "org.freedesktop.DBus.Peer", "Ping")) {
++                g_atomic_int_inc (&pings);
++                logind_send_all (connection, before_answer);
++                if (ping_mode == PING_SILENT)
++                        return;
++                if (ping_mode == PING_ERROR) {
++                        reply = dbus_message_new_error (call, DBUS_ERROR_ACCESS_DENIED, "harness");
++                        goto send;
++                }
++        }
++        if (dbus_message_is_method_call (call, PROPERTIES, "Get")) {
++                g_atomic_int_inc (&gets);
++                if (get_silent)
++                        return;
++                g_usleep (get_delay_ms * MS);
++                reply = dbus_message_new_method_return (call);
++                dbus_message_iter_init_append (reply, &iter);
++                dbus_message_iter_open_container (&iter, DBUS_TYPE_VARIANT, "b", &sub);
++                dbus_message_iter_append_basic (&sub, DBUS_TYPE_BOOLEAN, &yes);
++                dbus_message_iter_close_container (&iter, &sub);
++                goto send;
++        }
++
++        reply = dbus_message_new_method_return (call);
++        if (dbus_message_is_method_call (call, "org.freedesktop.login1.Manager", "GetSessionByPID"))
++                dbus_message_append_args (reply, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID);
++send:
++        dbus_connection_send (connection, reply, NULL);
++        dbus_connection_flush (connection);
++        dbus_message_unref (reply);
++}
++
++static gpointer
++logind_thread (gpointer address)
++{
++        DBusConnection *connection = dbus_connection_open_private (address, NULL);
++        DBusMessage *message;
++        char *kinds;
++
++        g_assert_nonnull (connection);
++        dbus_connection_set_exit_on_disconnect (connection, FALSE);
++        g_assert_true (dbus_bus_register (connection, NULL));
++        g_assert_cmpint (dbus_bus_request_name (connection, "org.freedesktop.login1", 0, NULL), ==,
++                         DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
++        g_atomic_int_set (&ready, 1);
++
++        while (dbus_connection_read_write (connection, 5)) {
++                kinds = g_atomic_pointer_get (&to_send);
++                if (kinds != NULL) {
++                        logind_send_all (connection, kinds);
++                        g_atomic_pointer_set (&to_send, NULL);
++                }
++                while ((message = dbus_connection_pop_message (connection)) != NULL) {
++                        if (dbus_message_get_type (message) == DBUS_MESSAGE_TYPE_METHOD_CALL)
++                                logind_answer (connection, message);
++                        dbus_message_unref (message);
++                }
++        }
++        return NULL;
++}
++
++/* What the listener told its monitor, in order. */
++static GString   *events;
++static GTestDBus *system_bus;
++static GTestDBus *session_bus;
++
++static DBusConnection  *system_connection;      /* the listener's own */
++static DBusConnection  *session_connection;
++static GDBusConnection *caller;
++
++static void
++event (const char *name)
++{
++        if (events->len > 0)
++                g_string_append_c (events, ' ');
++        g_string_append (events, name);
++}
++
++static void
++on_lock (GSListener *listener, gpointer data)
++{
++        event ("lock");
++        gs_listener_set_active (listener, TRUE);
++}
++
++static void
++on_unlocked (GSListener *listener, gpointer data)
++{
++        event ("unlocked");
++}
++
++static gboolean
++on_active_changed (GSListener *listener, gboolean active, gpointer data)
++{
++        event (active ? "up" : "down");
++        return TRUE;
++}
++
++static void
++on_switched (GSListener *listener, gboolean active, gpointer data)
++{
++        event ("switched");
++}
++
++static void
++on_suspend (GSListener *listener, gpointer data)
++{
++        event ("suspend");
++}
++
++/* logind sends these signals now; they stay in the listener's socket */
++static void
++logind_sends (const char *kinds)
++{
++        g_atomic_pointer_set (&to_send, (gpointer) kinds);
++        while (g_atomic_pointer_get (&to_send) != NULL)
++                g_usleep (1 * MS);
++        g_usleep (100 * MS);
++}
++
++/* what is in the socket goes to libdbus's queue */
++static void
++read_system_bus (void)
++{
++        gint64 end = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
++
++        while (dbus_connection_get_dispatch_status (system_connection) != DBUS_DISPATCH_DATA_REMAINS) {
++                g_assert_cmpint (g_get_monotonic_time (), <, end);
++                dbus_connection_read_write (system_connection, 50);
++        }
++}
++
++static gboolean gnome_name;
++
++static void
++send_lock_request (void)
++{
++        const char *name = gnome_name ? "org.gnome.ScreenSaver" : "org.freedesktop.ScreenSaver";
++        const char *path = gnome_name ? "/org/gnome/ScreenSaver" : "/org/freedesktop/ScreenSaver";
++        GDBusMessage *message = g_dbus_message_new_method_call (name, path, name, "Lock");
++
++        g_dbus_message_set_flags (message, G_DBUS_MESSAGE_FLAGS_NO_REPLY_EXPECTED);
++        g_dbus_connection_send_message (caller, message, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, NULL);
++        g_dbus_connection_flush_sync (caller, NULL, NULL);
++        g_object_unref (message);
++}
++
++/* Hand out what the session bus sent until a lock was asked of the monitor;
++ * returns the milliseconds the request took. */
++static gint64
++handle_lock_request (void)
++{
++        gint64 end = g_get_monotonic_time () + 40 * G_USEC_PER_SEC;
++        gint64 start;
++        gsize before = events->len;
++
++        for (;;) {
++                g_assert_cmpint (g_get_monotonic_time (), <, end);
++                dbus_connection_read_write (session_connection, 50);
++                while (dbus_connection_get_dispatch_status (session_connection) == DBUS_DISPATCH_DATA_REMAINS) {
++                        start = g_get_monotonic_time ();
++                        dbus_connection_dispatch (session_connection);
++                        if (strstr (events->str + before, "lock") != NULL
++                            && g_str_has_suffix (events->str, "lock up"))
++                                return (g_get_monotonic_time () - start) / MS;
++                }
++        }
++}
++
++static gint64
++lock_request (void)
++{
++        send_lock_request ();
++        return handle_lock_request ();
++}
++
++static void
++test_nothing_waiting (GSListener *listener)
++{
++        g_assert_cmpint (lock_request (), <, 900);
++        g_assert_cmpstr (events->str, ==, "lock up");
++        g_assert_cmpint (g_atomic_int_get (&pings), ==, 1);
++}
++
++static void
++test_unlock_in_queue (GSListener *listener)
++{
++        logind_sends ("U");
++        read_system_bus ();
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "unlocked lock up");
++}
++
++static void
++test_unlock_in_socket (GSListener *listener)
++{
++        logind_sends ("U");
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "unlocked lock up");
++}
++
++/* the name Unity's own lock request uses */
++static void
++test_gnome_name (GSListener *listener)
++{
++        gnome_name = TRUE;
++        logind_sends ("U");
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "unlocked lock up");
++}
++
++/* sent just before the answer: only the question brings it here */
++static void
++test_unlock_before_answer (GSListener *listener)
++{
++        before_answer = "U";
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "unlocked lock up");
++}
++
++/* The lock was asked for first; the two buses have no common order.  The
++ * session ends locked. */
++static void
++test_lock_then_unlock (GSListener *listener)
++{
++        send_lock_request ();
++        g_usleep (100 * MS);
++        logind_sends ("U");
++        handle_lock_request ();
++        g_assert_cmpstr (events->str, ==, "unlocked lock up");
++}
++
++static void
++test_lock_while_up (GSListener *listener)
++{
++        g_assert_true (gs_listener_set_active (listener, TRUE));
++        logind_sends ("U");
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "up down lock up");
++}
++
++/* An "active session" message waits, whose handler asks logind.  The lock
++ * comes first, after the time given to the answer and no more. */
++static void
++test_silent (GSListener *listener)
++{
++        gint64 ms;
++
++        ping_mode = PING_SILENT;
++        get_silent = TRUE;
++        logind_sends ("A");
++        read_system_bus ();
++        ms = lock_request ();
++        g_assert_cmpint (ms, >=, 900);
++        g_assert_cmpint (ms, <, 5000);
++        g_assert_cmpstr (events->str, ==, "lock up");
++        g_assert_cmpint (g_atomic_int_get (&gets), ==, 0);
++
++        /* not asked again for five seconds, by a clock that counts sleep */
++        g_assert_true (gs_listener_set_active (listener, FALSE));
++        g_assert_cmpint (lock_request (), <, 900);
++        g_assert_cmpint (g_atomic_int_get (&pings), ==, 1);
++
++        time_passed = 6 * G_USEC_PER_SEC;
++        g_assert_false (gs_listener_catch_up (listener));
++        g_assert_cmpint (g_atomic_int_get (&pings), ==, 2);
++}
++
++/* a refusal is an answer without the order: nothing handled, no pause */
++static void
++test_error (GSListener *listener)
++{
++        ping_mode = PING_ERROR;
++        logind_sends ("U");
++        read_system_bus ();
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "lock up");
++        g_assert_false (gs_listener_catch_up (listener));
++        g_assert_cmpint (g_atomic_int_get (&pings), ==, 2);
++}
++
++static void
++test_many (GSListener *listener)
++{
++        char *kinds = g_strnfill (301, 'P');
++
++        kinds[300] = 'U';
++        logind_sends (kinds);
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "unlocked lock up");
++}
++
++/* every handler takes 100 ms: the lock does not wait for all of them */
++static void
++test_time_bound (GSListener *listener)
++{
++        gint64 ms;
++
++        get_delay_ms = 100;
++        logind_sends ("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAU");
++        ms = lock_request ();
++        g_assert_cmpint (ms, >=, 900);
++        g_assert_cmpint (ms, <, 3500);
++        g_assert_true (g_str_has_prefix (events->str, "switched switched"));
++        g_assert_true (g_str_has_suffix (events->str, "switched lock up"));
++        g_assert_null (strstr (events->str, "unlocked"));
++}
++
++static void
++test_other_messages (GSListener *listener)
++{
++        logind_sends ("AS");
++        lock_request ();
++        g_assert_cmpstr (events->str, ==, "switched suspend lock up");
++}
++
++/* the result: an unlock of our own session, handled in this call */
++static void
++test_result (GSListener *listener)
++{
++        g_assert_false (gs_listener_catch_up (listener));
++        logind_sends ("O");
++        g_assert_false (gs_listener_catch_up (listener));
++        logind_sends ("U");
++        g_assert_true (gs_listener_catch_up (listener));
++        g_assert_false (gs_listener_catch_up (listener));
++
++        g_assert_true (gs_listener_set_active (listener, TRUE));
++        logind_sends ("U");
++        g_assert_true (gs_listener_catch_up (listener));
++        g_assert_cmpstr (events->str, ==, "unlocked up down");
++}
++
++static void
++catch_up_inside (GSListener *listener, gpointer data)
++{
++        event ("locked");
++        g_assert_false (gs_listener_catch_up (listener));
++}
++
++/* called while a message of the system bus is handled: returns at once */
++static void
++test_inside_handler (GSListener *listener)
++{
++        g_signal_connect (listener, "locked", G_CALLBACK (catch_up_inside), NULL);
++        logind_sends ("L");
++        read_system_bus ();
++        dbus_connection_dispatch (system_connection);
++        g_assert_cmpstr (events->str, ==, "locked");
++        g_assert_cmpint (g_atomic_int_get (&pings), ==, 0);
++
++        /* and is not left switched off */
++        logind_sends ("U");
++        g_assert_true (gs_listener_catch_up (listener));
++}
++
++static void
++stop_system_bus (GSListener *listener, gpointer data)
++{
++        g_test_dbus_stop (system_bus);
++        while (dbus_connection_read_write (system_connection, 50))
++                ;
++}
++
++/* the system bus goes away while its messages are handled */
++static void
++test_disconnected (GSListener *listener)
++{
++        g_signal_connect (listener, "suspend", G_CALLBACK (stop_system_bus), NULL);
++        g_test_expect_message (G_LOG_DOMAIN, G_LOG_LEVEL_MESSAGE, "Got disconnected from the system*");
++        logind_sends ("S");
++        lock_request ();
++        g_test_assert_expected_messages ();
++        g_assert_cmpstr (events->str, ==, "suspend lock up");
++        g_assert_false (gs_listener_catch_up (listener));
++}
++
++typedef struct {
++        const char *path;
++        void      (*func) (GSListener *listener);
++} Case;
++
++static const Case cases[] = {
++        { "/catch-up/nothing-waiting", test_nothing_waiting },
++        { "/catch-up/unlock-in-queue", test_unlock_in_queue },
++        { "/catch-up/unlock-in-socket", test_unlock_in_socket },
++        { "/catch-up/gnome-name", test_gnome_name },
++        { "/catch-up/unlock-before-answer", test_unlock_before_answer },
++        { "/catch-up/lock-then-unlock", test_lock_then_unlock },
++        { "/catch-up/lock-while-up", test_lock_while_up },
++        { "/catch-up/silent", test_silent },
++        { "/catch-up/error", test_error },
++        { "/catch-up/many", test_many },
++        { "/catch-up/time-bound", test_time_bound },
++        { "/catch-up/other-messages", test_other_messages },
++        { "/catch-up/result", test_result },
++        { "/catch-up/inside-handler", test_inside_handler },
++        { "/catch-up/disconnected", test_disconnected },
++};
++
++static void
++run_case (gconstpointer data)
++{
++        const Case *c = data;
++
++        if (g_test_subprocess ()) {
++                GSListener *listener;
++                GError *error = NULL;
++
++                dbus_threads_init_default ();
++                events = g_string_new (NULL);
++
++                /* the system bus first: bringing up a GTestDBus sets the
++                 * session bus address */
++                system_bus = g_test_dbus_new (G_TEST_DBUS_NONE);
++                g_test_dbus_up (system_bus);
++                g_setenv ("DBUS_SYSTEM_BUS_ADDRESS", g_test_dbus_get_bus_address (system_bus), TRUE);
++                g_thread_unref (g_thread_new ("logind", logind_thread,
++                                              g_strdup (g_test_dbus_get_bus_address (system_bus))));
++                while (!g_atomic_int_get (&ready))
++                        g_usleep (1 * MS);
++
++                session_bus = g_test_dbus_new (G_TEST_DBUS_NONE);
++                g_test_dbus_up (session_bus);
++                g_setenv ("XDG_SESSION_PATH", "/org/freedesktop/DisplayManager/Session0", TRUE);
++                g_unsetenv ("XDG_SESSION_ID");
++                g_setenv ("XDG_CURRENT_DESKTOP", "Unity:Unity7:ubuntu", TRUE);
++
++                listener = gs_listener_new ();
++                g_assert_true (gs_listener_acquire (listener, &error));
++                g_assert_no_error (error);
++                system_connection = dbus_bus_get (DBUS_BUS_SYSTEM, NULL);
++                session_connection = dbus_bus_get (DBUS_BUS_SESSION, NULL);
++                caller = g_dbus_connection_new_for_address_sync (g_test_dbus_get_bus_address (session_bus),
++                                                                 G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
++                                                                 G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
++                                                                 NULL, NULL, &error);
++                g_assert_no_error (error);
++
++                /* what the start has left in the queue */
++                while (dbus_connection_dispatch (system_connection) == DBUS_DISPATCH_DATA_REMAINS)
++                        ;
++                g_signal_connect (listener, "lock", G_CALLBACK (on_lock), NULL);
++                g_signal_connect (listener, "unlocked-inactive", G_CALLBACK (on_unlocked), NULL);
++                g_signal_connect (listener, "active-changed", G_CALLBACK (on_active_changed), NULL);
++                g_signal_connect (listener, "session-switched", G_CALLBACK (on_switched), NULL);
++                g_signal_connect (listener, "suspend", G_CALLBACK (on_suspend), NULL);
++
++                c->func (listener);
++                g_test_dbus_stop (session_bus);
++                if (g_test_dbus_get_bus_address (system_bus) != NULL)
++                        g_test_dbus_stop (system_bus);
++                return;
++        }
++
++        g_test_trap_subprocess (NULL, 60 * G_USEC_PER_SEC,
++                                G_TEST_SUBPROCESS_INHERIT_STDOUT | G_TEST_SUBPROCESS_INHERIT_STDERR);
++        if (!g_test_trap_has_passed ())
++                g_test_fail ();
++}
++
++int
++main (int argc, char **argv)
++{
++        char **args;
++        int n_args;
++        guint i;
++
++        /* report every case, not only up to the first failing one */
++        args = g_new0 (char *, argc + 2);
++        for (n_args = 0; n_args < argc; n_args++)
++                args[n_args] = argv[n_args];
++        args[n_args++] = (char *) "--keep-going";
++        g_test_init (&n_args, &args, NULL);
++
++        gs_debug_init (TRUE, FALSE);
++
++        for (i = 0; i < G_N_ELEMENTS (cases); i++)
++                g_test_add_data_func (cases[i].path, &cases[i], run_case);
++
++        return g_test_run ();
++}
