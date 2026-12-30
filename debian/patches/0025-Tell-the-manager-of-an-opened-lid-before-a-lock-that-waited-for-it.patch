@@ -1,0 +1,38 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sun, 27 Dec 2026 19:27:43 +0000
+Subject: Tell the manager of an opened lid also when a lock waited for it
+
+When a lock was put off until the lid is opened, the opened lid sent that
+lock to the display manager and returned before the manager was told that
+the lid is open. For the manager the lid stayed closed until it was
+closed and opened once more: the timer that brings the login screen 10 s
+after a locked session is shown did not start. Outside a Unity session a
+locked session that was shown again then stayed on light-locker's own
+window; in a Unity session the login screen is asked for at the return.
+
+The manager is now told first.
+
+Forwarded: no
+Last-Update: 2026-12-27
+Assisted-by: LLM claude-opus-5-6
+---
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -753,6 +753,8 @@ listener_lid_closed_cb (GSListener *list
+ {
+         gboolean closed = gs_listener_is_lid_closed (listener);
+ 
++        gs_manager_set_lid_closed (monitor->priv->manager, closed);
++
+         /* If the manager requested a lock when the lid was closed.
+          * We don't take the reason of the lock into account.
+          * That would only complicate it.
+@@ -769,8 +771,6 @@ listener_lid_closed_cb (GSListener *list
+                 return;
+         }
+ 
+-        gs_manager_set_lid_closed (monitor->priv->manager, closed);
+-
+         if (! monitor->priv->lock_on_lid)
+                 return;
+ 
