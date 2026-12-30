@@ -19,3 +19,4 @@
 0019-Make-good-a-lock-that-failed-while-the-session-was-not-visible.patch
 0021-Forget-a-put-off-lock-once-a-display-manager-lock-is-sent.patch
 0020-Take-the-idle-lock-while-the-session-is-not-visible.patch
+0022-Show-the-greeter-soon-when-a-locked-Unity-session-comes-back.patch

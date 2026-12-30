@@ -1,0 +1,233 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Thu, 24 Dec 2026 09:48:51 +0000
+Subject: Show the greeter soon when a locked Unity session comes back
+
+A locked session that is shown again (a VT key back from the greeter,
+or the return from a text console after an idle lock was taken there)
+stays on its own lock window for 10 s before light-locker switches to
+the greeter. The wait is there to show the window's text. In a Unity
+session the shell's blank can cover that text, and keys do nothing
+meanwhile: a black screen that does not react.
+
+In a Unity session light-locker now asks for the greeter when a session
+whose lock is up becomes visible again, through the display manager
+request and its 1 s delay that the resume uses already. The request is
+of a new, weakest kind that is given up when its turn comes if the lock
+is no longer up (an unlock in that second must not be followed by a
+switch, which would lock the session again) or the lid is closed. A
+lock request pending at the same moment takes its place. The 10 s timer
+stays and repeats the switch if the greeter did not come. The lock
+window is not touched.
+
+From the VT key to the greeter this leaves a few seconds (the session
+becomes active, the 1 s, the greeter's start) instead of about 11.
+Other desktops are unchanged.
+
+Forwarded: no
+Last-Update: 2026-12-24
+Assisted-by: LLM claude-fable-5-2
+---
+--- a/src/gs-dm-request.c
++++ b/src/gs-dm-request.c
+@@ -29,6 +29,40 @@ gs_dm_request_join (GSDMRequest *pending
+         return timer_running ? GS_DM_KEEP_TIMER : GS_DM_START_TIMER;
+ }
+ 
++/* Whether a request is still to be sent when its turn comes.  The switch
++ * asked for at the return of a locked session is only for a session that
++ * is still locked: after an unlock it would lock the session again. */
++gboolean
++gs_dm_request_still_wanted (GSDMRequest request,
++                            gboolean    active,
++                            gboolean    lid_closed)
++{
++        switch (request) {
++        case GS_DM_REQUEST_NONE:
++                return FALSE;
++        case GS_DM_REQUEST_SWITCH_IF_LOCKED:
++                return active && !lid_closed;
++        case GS_DM_REQUEST_SWITCH:
++        case GS_DM_REQUEST_LOCK:
++                return TRUE;
++        }
++
++        return TRUE;
++}
++
++/* In a Unity session a locked session that is shown again goes to the
++ * greeter after the request's short delay.  The lock window's text, which
++ * the manager shows for 10 s first, is not seen there. */
++gboolean
++gs_dm_request_switch_at_return (gboolean is_unity,
++                                gboolean was_visible,
++                                gboolean visible,
++                                gboolean active,
++                                gboolean lid_closed)
++{
++        return is_unity && !was_visible && visible && active && !lid_closed;
++}
++
+ /* On an announced sleep, with lock-on-suspend set: every answer either lets
+  * the sleep go on or leaves the wait armed, whose end lets it go on. */
+ GSSuspendAction
+--- a/src/gs-dm-request.h
++++ b/src/gs-dm-request.h
+@@ -19,6 +19,7 @@ G_BEGIN_DECLS
+ typedef enum
+ {
+         GS_DM_REQUEST_NONE,
++        GS_DM_REQUEST_SWITCH_IF_LOCKED, /* to the greeter, unless the lock is gone by then */
+         GS_DM_REQUEST_SWITCH,
+         GS_DM_REQUEST_LOCK
+ } GSDMRequest;
+@@ -35,6 +36,16 @@ GSDMAction gs_dm_request_join (GSDMReque
+                                gboolean     now,
+                                gboolean     timer_running);
+ 
++gboolean   gs_dm_request_still_wanted   (GSDMRequest  request,
++                                         gboolean     active,
++                                         gboolean     lid_closed);
++
++gboolean   gs_dm_request_switch_at_return (gboolean   is_unity,
++                                           gboolean   was_visible,
++                                           gboolean   visible,
++                                           gboolean   active,
++                                           gboolean   lid_closed);
++
+ typedef enum
+ {
+         GS_SUSPEND_RELEASE,     /* let the sleep go on now */
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -158,6 +158,13 @@ dm_request_fire (GSMonitor *monitor)
+                 return;
+         }
+ 
++        if (! gs_dm_request_still_wanted (request,
++                                          gs_manager_get_active (monitor->priv->manager),
++                                          gs_listener_is_lid_closed (monitor->priv->listener))) {
++                gs_debug ("No switch to the greeter: the session is no longer locked");
++                return;
++        }
++
+         if (request == GS_DM_REQUEST_LOCK) {
+                 gboolean sent = gs_listener_send_lock_session (monitor->priv->listener);
+ 
+@@ -517,6 +524,8 @@ listener_session_switched_cb (GSListener
+                               gboolean    active,
+                               GSMonitor  *monitor)
+ {
++        gboolean was_visible = gs_manager_get_session_visible (monitor->priv->manager);
++
+         gs_debug ("Session switched: %d", active);
+         gs_manager_set_session_visible (monitor->priv->manager, active);
+         if (!active)
+@@ -539,6 +548,14 @@ listener_session_switched_cb (GSListener
+                                     ! gs_manager_get_active (monitor->priv->manager));
+                 }
+         }
++
++        if (gs_dm_request_switch_at_return (gs_desktop_is_unity (g_getenv ("XDG_CURRENT_DESKTOP")),
++                                            was_visible, active,
++                                            gs_manager_get_active (monitor->priv->manager),
++                                            gs_listener_is_lid_closed (listener))) {
++                gs_debug ("Locked session shown again: asking for the greeter");
++                dm_request (monitor, GS_DM_REQUEST_SWITCH_IF_LOCKED, FALSE);
++        }
+ }
+ 
+ static void
+--- a/src/test-dm-request.c
++++ b/src/test-dm-request.c
+@@ -60,7 +60,7 @@ test_now_takes_the_pending_one (void)
+ static void
+ test_every_pair_of_kinds (void)
+ {
+-        GSDMRequest kinds[] = { GS_DM_REQUEST_SWITCH, GS_DM_REQUEST_LOCK };
++        GSDMRequest kinds[] = { GS_DM_REQUEST_SWITCH_IF_LOCKED, GS_DM_REQUEST_SWITCH, GS_DM_REQUEST_LOCK };
+         guint i, j;
+ 
+         for (i = 0; i < G_N_ELEMENTS (kinds); i++) {
+@@ -75,6 +75,72 @@ test_every_pair_of_kinds (void)
+ }
+ 
+ static void
++test_switch_if_locked_is_the_weakest (void)
++{
++        GSDMRequest pending;
++
++        g_assert_cmpint (GS_DM_REQUEST_NONE, <, GS_DM_REQUEST_SWITCH_IF_LOCKED);
++        g_assert_cmpint (GS_DM_REQUEST_SWITCH_IF_LOCKED, <, GS_DM_REQUEST_SWITCH);
++        g_assert_cmpint (GS_DM_REQUEST_SWITCH, <, GS_DM_REQUEST_LOCK);
++
++        /* joined into a running stronger request it changes nothing */
++        pending = GS_DM_REQUEST_SWITCH;
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_SWITCH_IF_LOCKED, FALSE, TRUE), ==, GS_DM_KEEP_TIMER);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_SWITCH);
++        pending = GS_DM_REQUEST_LOCK;
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_SWITCH_IF_LOCKED, FALSE, TRUE), ==, GS_DM_KEEP_TIMER);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++
++        /* a stronger one takes its place, on the timer that runs */
++        pending = GS_DM_REQUEST_SWITCH_IF_LOCKED;
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_SWITCH, FALSE, TRUE), ==, GS_DM_KEEP_TIMER);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_SWITCH);
++        pending = GS_DM_REQUEST_SWITCH_IF_LOCKED;
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_LOCK, TRUE, TRUE), ==, GS_DM_FIRE);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_LOCK);
++}
++
++static void
++test_still_wanted (void)
++{
++        gboolean active, lid;
++
++        /* the conditional switch: only for a session that is still locked,
++         * with the lid open */
++        g_assert_true (gs_dm_request_still_wanted (GS_DM_REQUEST_SWITCH_IF_LOCKED, TRUE, FALSE));
++        g_assert_false (gs_dm_request_still_wanted (GS_DM_REQUEST_SWITCH_IF_LOCKED, FALSE, FALSE));
++        g_assert_false (gs_dm_request_still_wanted (GS_DM_REQUEST_SWITCH_IF_LOCKED, TRUE, TRUE));
++        g_assert_false (gs_dm_request_still_wanted (GS_DM_REQUEST_SWITCH_IF_LOCKED, FALSE, TRUE));
++
++        /* the others are sent whatever became of the lock */
++        for (active = FALSE; active <= TRUE; active++) {
++                for (lid = FALSE; lid <= TRUE; lid++) {
++                        g_assert_true (gs_dm_request_still_wanted (GS_DM_REQUEST_SWITCH, active, lid));
++                        g_assert_true (gs_dm_request_still_wanted (GS_DM_REQUEST_LOCK, active, lid));
++                        g_assert_false (gs_dm_request_still_wanted (GS_DM_REQUEST_NONE, active, lid));
++                }
++        }
++}
++
++static void
++test_switch_at_return (void)
++{
++        /* is_unity, was_visible, visible, active, lid_closed */
++        g_assert_true (gs_dm_request_switch_at_return (TRUE, FALSE, TRUE, TRUE, FALSE));
++
++        /* another desktop keeps the lock window's text and its wait */
++        g_assert_false (gs_dm_request_switch_at_return (FALSE, FALSE, TRUE, TRUE, FALSE));
++        /* a repeated "visible", or a session that stays hidden or is hidden */
++        g_assert_false (gs_dm_request_switch_at_return (TRUE, TRUE, TRUE, TRUE, FALSE));
++        g_assert_false (gs_dm_request_switch_at_return (TRUE, FALSE, FALSE, TRUE, FALSE));
++        g_assert_false (gs_dm_request_switch_at_return (TRUE, TRUE, FALSE, TRUE, FALSE));
++        /* not locked: nothing to show a greeter for */
++        g_assert_false (gs_dm_request_switch_at_return (TRUE, FALSE, TRUE, FALSE, FALSE));
++        /* no VT switch with the lid closed */
++        g_assert_false (gs_dm_request_switch_at_return (TRUE, FALSE, TRUE, TRUE, TRUE));
++}
++
++static void
+ test_suspend_cases (void)
+ {
+         /* active, mapped, wait armed, visible */
+@@ -120,6 +186,9 @@ main (int argc, char **argv)
+         g_test_add_func ("/dm-request/lock-wins", test_lock_wins_over_switch);
+         g_test_add_func ("/dm-request/now-takes-pending", test_now_takes_the_pending_one);
+         g_test_add_func ("/dm-request/every-pair", test_every_pair_of_kinds);
++        g_test_add_func ("/dm-request/switch-if-locked-is-the-weakest", test_switch_if_locked_is_the_weakest);
++        g_test_add_func ("/dm-request/still-wanted", test_still_wanted);
++        g_test_add_func ("/dm-request/switch-at-return", test_switch_at_return);
+         g_test_add_func ("/suspend/cases", test_suspend_cases);
+         g_test_add_func ("/suspend/never-holds", test_suspend_never_holds);
+ 
