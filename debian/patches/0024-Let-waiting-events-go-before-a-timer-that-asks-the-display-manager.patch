@@ -1,0 +1,487 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sat, 26 Dec 2026 06:55:28 +0000
+Subject: Let waiting events go before a timer that asks the display manager
+
+light-locker asks the display manager for the login screen from two
+timers: the one that brings the login screen 10 s after a locked session
+is shown, and the one second timer of a lock or switch request. Both ran
+at the main loop's default priority, like the sources of the bus
+connections. When the main loop had not run for a while, a timer that
+was due ran in the first turn, before the messages that had arrived
+meanwhile were handed out, among them an unlock or "session hidden",
+either of which removes it. The login screen was then asked for on a
+state that was no longer true: it came up once more over a session the
+user had just unlocked.
+
+These two timers are now attached one step below the default priority
+(G_PRIORITY_DEFAULT + 10): GLib runs them only in a turn in which no bus
+message and no X event waits, so what has arrived is handled first.
+GTK's resize and redraw are lower still and do not hold them back.
+
+The timers that lock (the lock after blank, the idle lock of a session
+that is not visible) keep the default priority: for a lock, acting on
+the older state is the safe side. So do the cover's tick, the lock
+window's watchdog, the suspend wait and the reconnect.
+
+test-timer-order sends itself a backlog over a private bus, once left in
+libdbus's queue and once in the socket, and checks that a timer of the
+default priority runs beside it and a timer of the helper only after it.
+
+Forwarded: no
+Last-Update: 2026-12-26
+Assisted-by: LLM claude-fable-5-2
+---
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -96,6 +96,8 @@ light_locker_SOURCES =	\
+ 	gs-grab-bounded.h	\
+ 	gs-dm-request.c		\
+ 	gs-dm-request.h		\
++	gs-after-events.c	\
++	gs-after-events.h	\
+ 	gs-own-lock.c		\
+ 	gs-own-lock.h		\
+ 	gs-idle-lock.c		\
+@@ -132,7 +134,7 @@ preview_LDADD =		\
+ 	$(SAVER_LIBS)			\
+ 	$(NULL)
+ 
+-check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock test-idle-lock
++check_PROGRAMS = test-listener-inhibit test-lock-after test-cover test-grab-bounded test-dm-request test-own-lock test-idle-lock test-timer-order
+ TESTS = $(check_PROGRAMS)
+ 
+ test_listener_inhibit_SOURCES =	\
+@@ -182,6 +184,8 @@ test_cover_SOURCES =		\
+ 	gs-grab-bounded.h	\
+ 	gs-content.c		\
+ 	gs-content.h		\
++	gs-after-events.c	\
++	gs-after-events.h	\
+ 	gs-lock-after.c		\
+ 	gs-lock-after.h		\
+ 	gs-debug.c		\
+@@ -238,6 +242,18 @@ test_idle_lock_LDADD =		\
+ 	$(LIGHT_LOCKER_LIBS)	\
+ 	$(NULL)
+ 
++test_timer_order_SOURCES =	\
++	test-timer-order.c	\
++	gs-after-events.c	\
++	gs-after-events.h	\
++	gs-debug.c		\
++	gs-debug.h		\
++	$(NULL)
++
++test_timer_order_LDADD =	\
++	$(LIGHT_LOCKER_LIBS)	\
++	$(NULL)
++
+ EXTRA_DIST =				\
+ 	debug-screensaver.sh		\
+ 	gs-marshal.list			\
+--- /dev/null
++++ b/src/gs-after-events.c
+@@ -0,0 +1,29 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A timer that lets waiting events go first
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include "gs-after-events.h"
++#include "gs-debug.h"
++
++/* For a timer that asks the display manager for something.  When the main
++ * loop has not run for a while, such a timer is due together with the
++ * messages that arrived meanwhile, among them perhaps the unlock that ends
++ * it.  At this priority GLib runs it only in a turn in which no bus message
++ * and no X event waits. */
++guint
++gs_timeout_add_seconds_after_events (guint       seconds,
++                                     GSourceFunc function,
++                                     gpointer    data)
++{
++        gs_debug ("Timer of %u s, after waiting events", seconds);
++
++        return g_timeout_add_seconds_full (GS_PRIORITY_AFTER_EVENTS, seconds, function, data, NULL);
++}
+--- /dev/null
++++ b/src/gs-after-events.h
+@@ -0,0 +1,28 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A timer that lets waiting events go first
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef __GS_AFTER_EVENTS_H
++#define __GS_AFTER_EVENTS_H
++
++#include <glib.h>
++
++G_BEGIN_DECLS
++
++/* Below the bus connections' sources and GDK's event source, which run at
++ * G_PRIORITY_DEFAULT; above GTK's resize and redraw. */
++#define GS_PRIORITY_AFTER_EVENTS (G_PRIORITY_DEFAULT + 10)
++
++guint gs_timeout_add_seconds_after_events (guint       seconds,
++                                           GSourceFunc function,
++                                           gpointer    data);
++
++G_END_DECLS
++
++#endif /* __GS_AFTER_EVENTS_H */
+--- a/src/gs-manager.c
++++ b/src/gs-manager.c
+@@ -32,6 +32,7 @@
+ #include "gs-content.h"
+ #include "gs-cover.h"
+ #include "gs-lock-after.h"
++#include "gs-after-events.h"
+ #include "gs-debug.h"
+ 
+ static void gs_manager_class_init (GSManagerClass *klass);
+@@ -450,9 +451,9 @@ gs_manager_timed_switch (GSManager *mana
+ 
+         gs_debug ("Start switch to greeter timer");
+ 
+-        manager->priv->greeter_timeout_id = g_timeout_add_seconds (10,
+-                                                                   (GSourceFunc)switch_greeter_timeout,
+-                                                                   manager);
++        manager->priv->greeter_timeout_id = gs_timeout_add_seconds_after_events (10,
++                                                                                 (GSourceFunc)switch_greeter_timeout,
++                                                                                 manager);
+ }
+ 
+ static void
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -40,6 +40,7 @@
+ #include "gs-debug.h"
+ #include "gs-lock-after.h"
+ #include "gs-dm-request.h"
++#include "gs-after-events.h"
+ #include "gs-own-lock.h"
+ #include "gs-idle-lock.h"
+ #include "gs-idle-watch.h"
+@@ -221,9 +222,9 @@ dm_request (GSMonitor   *monitor,
+                 dm_request_fire (monitor);
+                 break;
+         case GS_DM_START_TIMER:
+-                monitor->priv->request_id = g_timeout_add_seconds (1,
+-                                                                   (GSourceFunc)dm_request_timeout_cb,
+-                                                                   monitor);
++                monitor->priv->request_id = gs_timeout_add_seconds_after_events (1,
++                                                                                 (GSourceFunc)dm_request_timeout_cb,
++                                                                                 monitor);
+                 break;
+         case GS_DM_KEEP_TIMER:
+                 break;
+--- /dev/null
++++ b/src/test-timer-order.c
+@@ -0,0 +1,294 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * A timer made by gs_timeout_add_seconds_after_events() runs after the bus
++ * messages that are already there; a timer of the default priority does not.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <poll.h>
++#include <gio/gio.h>
++#include <dbus/dbus.h>
++#include <dbus/dbus-glib-lowlevel.h>
++
++#include "gs-after-events.h"
++
++#define N_SIGNALS 20
++#define TEST_PATH "/org/freedesktop/LightLockerTest"
++#define TEST_IFACE "org.freedesktop.LightLockerTest"
++
++static GTestDBus *bus;
++
++typedef struct
++{
++        GMainLoop *loop;
++        gint       handled;
++        gint       at_default;          /* messages handled when the default timer ran */
++        gint       at_after_events;     /* ... when the helper's timer ran */
++        guint      default_id;
++        guint      after_events_id;
++} Order;
++
++static DBusConnection *
++open_connection (void)
++{
++        DBusConnection *connection;
++        DBusError       error;
++
++        dbus_error_init (&error);
++        connection = dbus_connection_open_private (g_test_dbus_get_bus_address (bus), &error);
++        g_assert_nonnull (connection);
++        dbus_connection_set_exit_on_disconnect (connection, FALSE);
++        g_assert_true (dbus_bus_register (connection, &error));
++
++        return connection;
++}
++
++static void
++close_connection (DBusConnection *connection)
++{
++        dbus_connection_close (connection);
++        dbus_connection_unref (connection);
++}
++
++static DBusHandlerResult
++count_filter (DBusConnection *connection,
++              DBusMessage    *message,
++              void           *data)
++{
++        Order *order = data;
++
++        if (dbus_message_is_signal (message, TEST_IFACE, "Tick")) {
++                order->handled++;
++                return DBUS_HANDLER_RESULT_HANDLED;
++        }
++
++        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++}
++
++static void
++send_signals (DBusConnection *connection)
++{
++        gint i;
++
++        for (i = 0; i < N_SIGNALS; i++) {
++                DBusMessage *message = dbus_message_new_signal (TEST_PATH, TEST_IFACE, "Tick");
++
++                g_assert_nonnull (message);
++                g_assert_true (dbus_connection_send (connection, message, NULL));
++                dbus_message_unref (message);
++        }
++        dbus_connection_flush (connection);
++}
++
++/* The bus daemon answers in order: when this returns, it has passed on
++ * everything the connection sent before. */
++static void
++round_trip (DBusConnection *connection)
++{
++        DBusError  error;
++        char      *id;
++
++        dbus_error_init (&error);
++        id = dbus_bus_get_id (connection, &error);
++        g_assert_nonnull (id);
++        dbus_free (id);
++}
++
++static gboolean
++default_timer_cb (gpointer data)
++{
++        Order *order = data;
++
++        order->at_default = order->handled;
++        order->default_id = 0;
++
++        return G_SOURCE_REMOVE;
++}
++
++static gboolean
++after_events_timer_cb (gpointer data)
++{
++        Order *order = data;
++
++        order->at_after_events = order->handled;
++        order->after_events_id = 0;
++        g_main_loop_quit (order->loop);
++
++        return G_SOURCE_REMOVE;
++}
++
++static gboolean
++give_up_cb (gpointer data)
++{
++        Order *order = data;
++
++        g_main_loop_quit (order->loop);
++
++        return G_SOURCE_REMOVE;
++}
++
++static DBusConnection *
++receiver_new (Order *order)
++{
++        DBusConnection *receiver = open_connection ();
++        DBusError       error;
++
++        dbus_error_init (&error);
++        dbus_bus_add_match (receiver, "type='signal',interface='" TEST_IFACE "'", &error);
++        g_assert_false (dbus_error_is_set (&error));
++        g_assert_true (dbus_connection_add_filter (receiver, count_filter, order, NULL));
++        dbus_connection_setup_with_g_main (receiver, NULL);
++
++        return receiver;
++}
++
++/* The backlog is where the test wants it.  Both timers are attached and
++ * then left to become due before the loop turns for the first time: GLib
++ * moves a seconds timer's time to a mark within the second, up to three
++ * quarters of a second later.  The loop then runs until the helper's timer
++ * has run, or for 10 s. */
++static void
++attach_timers_and_wait (Order *order)
++{
++        order->handled = 0;
++        order->at_default = -1;
++        order->at_after_events = -1;
++
++        order->default_id = g_timeout_add (0, default_timer_cb, order);
++        order->after_events_id = gs_timeout_add_seconds_after_events (0, after_events_timer_cb, order);
++
++        g_usleep (1100 * G_TIME_SPAN_MILLISECOND);
++}
++
++static void
++run_loop (Order *order)
++{
++        guint give_up;
++
++        order->loop = g_main_loop_new (NULL, FALSE);
++        give_up = g_timeout_add_seconds_full (G_PRIORITY_LOW, 10, give_up_cb, order, NULL);
++
++        g_main_loop_run (order->loop);
++
++        if (order->at_after_events >= 0) {
++                g_source_remove (give_up);
++        }
++        /* a timer that did not run is not left for the next attempt */
++        if (order->default_id != 0) {
++                g_source_remove (order->default_id);
++                order->default_id = 0;
++        }
++        if (order->after_events_id != 0) {
++                g_source_remove (order->after_events_id);
++                order->after_events_id = 0;
++        }
++        g_main_loop_unref (order->loop);
++}
++
++static void
++assert_order (Order *order)
++{
++        /* it does run, on the empty queue */
++        g_assert_cmpint (order->at_after_events, >=, 0);
++        /* a timer of the default priority runs beside the backlog... */
++        g_assert_cmpint (order->at_default, >=, 0);
++        g_assert_cmpint (order->at_default, <, N_SIGNALS);
++        /* ...the helper's only after all of it */
++        g_assert_cmpint (order->at_after_events, ==, N_SIGNALS);
++}
++
++/* The backlog is in libdbus's queue: the receiver sent the signals itself
++ * and its own blocking call read them in. */
++static void
++test_backlog_in_the_queue (void)
++{
++        Order           order = { 0 };
++        DBusConnection *receiver = receiver_new (&order);
++
++        send_signals (receiver);
++        round_trip (receiver);
++        g_assert_cmpint (dbus_connection_get_dispatch_status (receiver), ==, DBUS_DISPATCH_DATA_REMAINS);
++
++        attach_timers_and_wait (&order);
++        g_assert_cmpint (dbus_connection_get_dispatch_status (receiver), ==, DBUS_DISPATCH_DATA_REMAINS);
++        g_assert_cmpint (order.handled, ==, 0);
++
++        run_loop (&order);
++        assert_order (&order);
++
++        close_connection (receiver);
++}
++
++static gboolean
++backlog_in_the_socket_once (Order *order)
++{
++        DBusConnection *receiver = receiver_new (order);
++        DBusConnection *sender = open_connection ();
++        struct pollfd   pfd = { 0 };
++        int             fd = -1;
++        gboolean        readable;
++
++        /* the match rule has reached the bus daemon */
++        round_trip (receiver);
++
++        send_signals (sender);
++        round_trip (sender);
++
++        g_assert_true (dbus_connection_get_unix_fd (receiver, &fd));
++        pfd.fd = fd;
++        pfd.events = POLLIN;
++        readable = poll (&pfd, 1, 5000) == 1;
++        /* for the rest of the signals to follow the first */
++        g_usleep (200 * G_TIME_SPAN_MILLISECOND);
++
++        if (readable) {
++                attach_timers_and_wait (order);
++                run_loop (order);
++        }
++
++        close_connection (sender);
++        close_connection (receiver);
++
++        return readable && order->at_after_events == N_SIGNALS;
++}
++
++/* The backlog is still in the socket, as after a main loop that did not
++ * run: nothing has read it. */
++static void
++test_backlog_in_the_socket (void)
++{
++        Order order = { 0 };
++
++        /* once more if the signals were not all there in time */
++        if (! backlog_in_the_socket_once (&order)) {
++                g_assert_true (backlog_in_the_socket_once (&order));
++        }
++        assert_order (&order);
++}
++
++int
++main (int argc, char **argv)
++{
++        int res;
++
++        g_test_init (&argc, &argv, NULL);
++
++        bus = g_test_dbus_new (G_TEST_DBUS_NONE);
++        g_test_dbus_up (bus);
++
++        g_test_add_func ("/timer-order/backlog-in-the-queue", test_backlog_in_the_queue);
++        g_test_add_func ("/timer-order/backlog-in-the-socket", test_backlog_in_the_socket);
++
++        res = g_test_run ();
++
++        g_test_dbus_down (bus);
++        g_object_unref (bus);
++
++        return res;
++}

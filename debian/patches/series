@@ -21,3 +21,4 @@
 0020-Take-the-idle-lock-while-the-session-is-not-visible.patch
 0022-Show-the-greeter-soon-when-a-locked-Unity-session-comes-back.patch
 0023-End-our-display-manager-requests-at-an-unlock.patch
+0024-Let-waiting-events-go-before-a-timer-that-asks-the-display-manager.patch
