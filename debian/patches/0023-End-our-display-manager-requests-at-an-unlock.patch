@@ -1,0 +1,171 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Fri, 25 Dec 2026 21:25:00 +0000
+Subject: End our display manager requests at an unlock
+
+light-locker asks the display manager for a lock or for the greeter
+either at once or after a one second timer, and remembers a lock that
+is put off until the unblank or until the lid is opened. When the
+session was unlocked, only a lock that was still owed was forgotten:
+a request whose timer was running was sent all the same, and a put-off
+lock was sent at the next unblank or lid opening. The user who had just
+opened the session got the login screen again. The timers without an
+end at an unlock are upstream's; it is wrong all the same.
+
+When light-locker handles an unlock of its session it now ends what it
+had stored or timed for the display manager before: the request, its
+timer and the put-off lock. What is asked after the unlock is a new
+request. This is so on every desktop.
+
+The order between an unlock and a lock that is asked for on another bus
+is the matter of patch 0026.
+
+Forwarded: no
+Last-Update: 2026-12-28
+Assisted-by: LLM claude-fable-5-2
+---
+--- a/src/gs-dm-request.c
++++ b/src/gs-dm-request.c
+@@ -63,6 +63,18 @@ gs_dm_request_switch_at_return (gboolean
+         return is_unity && !was_visible && visible && active && !lid_closed;
+ }
+ 
++/* What an unlock leaves of what was stored for the display manager before
++ * it: nothing.  A request asked after the unlock joins an empty slot. */
++void
++gs_dm_request_end (GSDMRequest *pending,
++                   gboolean    *timer_running,
++                   gboolean    *put_off)
++{
++        *pending = GS_DM_REQUEST_NONE;
++        *timer_running = FALSE;
++        *put_off = FALSE;
++}
++
+ /* On an announced sleep, with lock-on-suspend set: every answer either lets
+  * the sleep go on or leaves the wait armed, whose end lets it go on. */
+ GSSuspendAction
+--- a/src/gs-dm-request.h
++++ b/src/gs-dm-request.h
+@@ -46,6 +46,10 @@ gboolean   gs_dm_request_switch_at_retur
+                                            gboolean   active,
+                                            gboolean   lid_closed);
+ 
++void       gs_dm_request_end  (GSDMRequest *pending,
++                               gboolean    *timer_running,
++                               gboolean    *put_off);
++
+ typedef enum
+ {
+         GS_SUSPEND_RELEASE,     /* let the sleep go on now */
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -186,6 +186,29 @@ dm_request_timeout_cb (GSMonitor *monito
+         return G_SOURCE_REMOVE;
+ }
+ 
++/* An unlock ends what was stored or timed for the display manager before
++ * it: a lock or a switch sent afterwards would hide a session that the user
++ * has just opened.  What is asked after the unlock is a new request. */
++static void
++unlock_ends_dm_requests (GSMonitor *monitor)
++{
++        GSDMRequest request = monitor->priv->request;
++        gboolean    timer = monitor->priv->request_id != 0;
++        gboolean    put_off = monitor->priv->perform_lock;
++
++        gs_debug ("Unlock: ends the display manager request %d, timer %d, put-off lock %d",
++                  request, timer, put_off);
++
++        gs_dm_request_end (&request, &timer, &put_off);
++
++        monitor->priv->request = request;
++        if (! timer && monitor->priv->request_id != 0) {
++                g_source_remove (monitor->priv->request_id);
++                monitor->priv->request_id = 0;
++        }
++        monitor->priv->perform_lock = put_off;
++}
++
+ /* now: at once, else after 1 s for the VT switch or the resume to complete. */
+ static void
+ dm_request (GSMonitor   *monitor,
+@@ -566,6 +589,7 @@ listener_unlocked_inactive_cb (GSListene
+                 gs_listener_delay_suspend (monitor->priv->listener);
+         suspend_wait_end (monitor, TRUE);
+         lock_owed_event (monitor, GS_OWED_UNLOCKED, FALSE);
++        unlock_ends_dm_requests (monitor);
+         idle_lock_unlocked (monitor);
+ }
+ 
+@@ -611,6 +635,7 @@ listener_active_changed_cb (GSListener *
+         if (!active) {
+                 monitor->priv->mapped = FALSE;
+                 lock_owed_event (monitor, GS_OWED_UNLOCKED, FALSE);
++                unlock_ends_dm_requests (monitor);
+                 idle_lock_unlocked (monitor);
+                 suspend_wait_end (monitor, TRUE);
+         }
+--- a/src/test-dm-request.c
++++ b/src/test-dm-request.c
+@@ -140,6 +140,52 @@ test_switch_at_return (void)
+         g_assert_false (gs_dm_request_switch_at_return (TRUE, FALSE, TRUE, TRUE, TRUE));
+ }
+ 
++/* Every kind stored, with or without its timer and a put-off lock: an
++ * unlock leaves none of them. */
++static void
++test_unlock_ends_what_was_stored (void)
++{
++        GSDMRequest kinds[] = { GS_DM_REQUEST_NONE, GS_DM_REQUEST_SWITCH_IF_LOCKED,
++                                GS_DM_REQUEST_SWITCH, GS_DM_REQUEST_LOCK };
++        guint       k;
++        gint        timer;
++        gint        put_off;
++
++        for (k = 0; k < G_N_ELEMENTS (kinds); k++) {
++                for (timer = 0; timer < 2; timer++) {
++                        for (put_off = 0; put_off < 2; put_off++) {
++                                GSDMRequest pending = kinds[k];
++                                gboolean    timer_running = timer;
++                                gboolean    lock_put_off = put_off;
++
++                                gs_dm_request_end (&pending, &timer_running, &lock_put_off);
++                                g_assert_cmpint (pending, ==, GS_DM_REQUEST_NONE);
++                                g_assert_false (timer_running);
++                                g_assert_false (lock_put_off);
++                        }
++                }
++        }
++}
++
++/* A lock waits for its timer, the session is unlocked, then a switch is
++ * asked: it starts a timer of its own and is a switch, not the old lock. */
++static void
++test_after_an_unlock_a_request_is_new (void)
++{
++        GSDMRequest pending = GS_DM_REQUEST_NONE;
++        gboolean    timer_running = FALSE;
++        gboolean    put_off = TRUE;
++
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_LOCK, FALSE, timer_running), ==, GS_DM_START_TIMER);
++        timer_running = TRUE;
++
++        gs_dm_request_end (&pending, &timer_running, &put_off);
++
++        g_assert_cmpint (gs_dm_request_join (&pending, GS_DM_REQUEST_SWITCH, FALSE, timer_running), ==, GS_DM_START_TIMER);
++        g_assert_cmpint (pending, ==, GS_DM_REQUEST_SWITCH);
++        g_assert_false (put_off);
++}
++
+ static void
+ test_suspend_cases (void)
+ {
+@@ -189,6 +235,8 @@ main (int argc, char **argv)
+         g_test_add_func ("/dm-request/switch-if-locked-is-the-weakest", test_switch_if_locked_is_the_weakest);
+         g_test_add_func ("/dm-request/still-wanted", test_still_wanted);
+         g_test_add_func ("/dm-request/switch-at-return", test_switch_at_return);
++        g_test_add_func ("/dm-request/unlock-ends-what-was-stored", test_unlock_ends_what_was_stored);
++        g_test_add_func ("/dm-request/after-an-unlock-a-request-is-new", test_after_an_unlock_a_request_is_new);
+         g_test_add_func ("/suspend/cases", test_suspend_cases);
+         g_test_add_func ("/suspend/never-holds", test_suspend_never_holds);
+ 
